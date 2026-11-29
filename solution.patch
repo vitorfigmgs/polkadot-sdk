@@ -1,0 +1,4207 @@
+diff --git a/substrate/client/network-gossip/src/bridge.rs b/substrate/client/network-gossip/src/bridge.rs
+index de1c443d934..c36375a4c36 100644
+--- a/substrate/client/network-gossip/src/bridge.rs
++++ b/substrate/client/network-gossip/src/bridge.rs
+@@ -17,7 +17,9 @@
+ // along with this program. If not, see <https://www.gnu.org/licenses/>.
+ 
+ use crate::{
+-	state_machine::{ConsensusGossip, TopicNotification, PERIODIC_MAINTENANCE_INTERVAL},
++	state_machine::{
++		ConsensusGossip, IncomingMessage, TopicNotification, PERIODIC_MAINTENANCE_INTERVAL,
++	},
+ 	Network, Syncing, Validator,
+ };
+ 
+@@ -37,14 +39,30 @@ use prometheus_endpoint::Registry;
+ use sc_network_types::PeerId;
+ use sp_runtime::traits::Block as BlockT;
+ use std::{
+-	collections::{HashMap, VecDeque},
++	collections::HashMap,
+ 	pin::Pin,
+ 	sync::Arc,
+ 	task::{Context, Poll},
+ };
+ 
++/// Maximum number of inbound events, from the notification and sync event streams together,
++/// that a single poll of [`GossipEngine`] takes.
++const MAX_INBOUND_EVENTS_PER_POLL: usize = 1024;
++
++/// Number of messages, in addition to the retained ones it starts with, that a subscriber created
++/// with [`GossipEngine::messages_for`] holds unread. Further messages are discarded for it.
++///
++/// A poll forwards at most one message per inbound event, so a subscriber that reads after every
++/// poll never has a message discarded.
++const SUBSCRIBER_BUFFER_SIZE: usize = MAX_INBOUND_EVENTS_PER_POLL;
++
+ /// Wraps around an implementation of the [`Network`] trait and provides gossiping capabilities on
+ /// top of it.
++///
++/// Subscribers created with [`GossipEngine::messages_for`] never slow the engine down: a message
++/// that doesn't fit in a subscriber's buffer is discarded for that subscriber. A message discarded
++/// for every subscriber of its topic is treated as if it had never been received, so that a later
++/// copy of it can be delivered.
+ pub struct GossipEngine<B: BlockT> {
+ 	state_machine: ConsensusGossip<B>,
+ 	network: Box<dyn Network<B> + Send>,
+@@ -58,26 +76,10 @@ pub struct GossipEngine<B: BlockT> {
+ 	notification_service: Box<dyn NotificationService>,
+ 	/// Outgoing events to the consumer.
+ 	message_sinks: HashMap<B::Hash, Vec<Sender<TopicNotification>>>,
+-	/// Buffered messages (see [`ForwardingState`]).
+-	forwarding_state: ForwardingState<B>,
+ 
+ 	is_terminated: bool,
+ }
+ 
+-/// A gossip engine receives messages from the network via the `network_event_stream` and forwards
+-/// them to upper layers via the `message_sinks`. In the scenario where messages have been received
+-/// from the network but a subscribed message sink is not yet ready to receive the messages, the
+-/// messages are buffered. To model this process a gossip engine can be in two states.
+-enum ForwardingState<B: BlockT> {
+-	/// The gossip engine is currently not forwarding any messages and will poll the network for
+-	/// more messages to forward.
+-	Idle,
+-	/// The gossip engine is in the progress of forwarding messages and thus will not poll the
+-	/// network for more messages until it has send all current messages into the subscribed
+-	/// message sinks.
+-	Busy(VecDeque<(B::Hash, TopicNotification)>),
+-}
+-
+ impl<B: BlockT> Unpin for GossipEngine<B> {}
+ 
+ impl<B: BlockT> GossipEngine<B> {
+@@ -108,7 +110,6 @@ impl<B: BlockT> GossipEngine<B> {
+ 
+ 			sync_event_stream,
+ 			message_sinks: HashMap::new(),
+-			forwarding_state: ForwardingState::Idle,
+ 
+ 			is_terminated: false,
+ 		}
+@@ -139,14 +140,15 @@ impl<B: BlockT> GossipEngine<B> {
+ 	}
+ 
+ 	/// Get data of valid, incoming messages for a topic (but might have expired meanwhile).
++	///
++	/// The receiver starts with all the messages of the topic retained so far. In addition to
++	/// those, it holds at most [`SUBSCRIBER_BUFFER_SIZE`] unread messages: further messages are
++	/// discarded for it until it reads.
+ 	pub fn messages_for(&mut self, topic: B::Hash) -> Receiver<TopicNotification> {
+ 		let past_messages = self.state_machine.messages_for(topic).collect::<Vec<_>>();
+-		// The channel length is not critical for correctness. By the implementation of `channel`
+-		// each sender is guaranteed a single buffer slot, making it a non-rendezvous channel and
+-		// thus preventing direct dead-locks. A minimum channel length of 10 is an estimate based on
+-		// the fact that despite `NotificationsReceived` having a `Vec` of messages, it only ever
+-		// contains a single message.
+-		let (mut tx, rx) = channel(usize::max(past_messages.len(), 10));
++		// Each sender of the channel is guaranteed a slot in addition to the buffer, and there is
++		// a single one.
++		let (mut tx, rx) = channel(past_messages.len() + SUBSCRIBER_BUFFER_SIZE - 1);
+ 
+ 		for notification in past_messages {
+ 			tx.try_send(notification)
+@@ -190,6 +192,95 @@ impl<B: BlockT> GossipEngine<B> {
+ 	pub fn take_notification_service(self) -> Box<dyn NotificationService> {
+ 		self.notification_service
+ 	}
++
++	/// Handle an event of the notification service.
++	fn on_notification_event(&mut self, event: NotificationEvent) {
++		match event {
++			NotificationEvent::ValidateInboundSubstream { peer, handshake, result_tx, .. } => {
++				// only accept peers whose role can be determined
++				let result = self
++					.network
++					.peer_role(peer, handshake)
++					.map_or(ValidationResult::Reject, |_| ValidationResult::Accept);
++				let _ = result_tx.send(result);
++			},
++			NotificationEvent::NotificationStreamOpened { peer, handshake, .. } => {
++				if let Some(role) = self.network.peer_role(peer, handshake) {
++					self.state_machine.new_peer(&mut self.notification_service, peer, role);
++				} else {
++					log::debug!(target: "gossip", "role for {peer} couldn't be determined");
++				}
++			},
++			NotificationEvent::NotificationStreamClosed { peer } => {
++				self.state_machine.peer_disconnected(&mut self.notification_service, peer);
++			},
++			NotificationEvent::NotificationReceived { peer, notification } => {
++				let to_forward = self.state_machine.on_incoming(
++					&mut *self.network,
++					&mut self.notification_service,
++					peer,
++					vec![notification],
++				);
++				for message in to_forward {
++					self.forward(message);
++				}
++			},
++		}
++	}
++
++	/// Handle an event of the syncing service.
++	fn on_sync_event(&mut self, event: SyncEvent) {
++		match event {
++			SyncEvent::PeerConnected { peer_id: remote, roles: _ } => {
++				self.network.add_set_reserved(remote, self.protocol.clone())
++			},
++			SyncEvent::PeerDisconnected(remote) => {
++				self.network.remove_set_reserved(remote, self.protocol.clone())
++			},
++		}
++	}
++
++	/// Deliver `message` to the subscribers of its topic that have room for it.
++	///
++	/// If it's discarded for every subscriber, it's forgotten, as if it had never been received.
++	fn forward(&mut self, message: IncomingMessage<B>) {
++		let topic = message.topic;
++		let Some(sinks) = self.message_sinks.get_mut(&topic) else { return };
++
++		let (mut delivered, mut discarded) = (0usize, 0usize);
++		sinks.retain_mut(|sink| match sink.try_send(message.notification.clone()) {
++			Ok(()) => {
++				delivered += 1;
++				true
++			},
++			Err(error) if error.is_full() => {
++				discarded += 1;
++				true
++			},
++			// The receiver has been dropped.
++			Err(_) => false,
++		});
++		if sinks.is_empty() {
++			self.message_sinks.remove(&topic);
++		}
++
++		trace!(
++			target: "gossip",
++			"Pushed consensus message for {topic} to {delivered} sink(s), discarded for \
++			 {discarded}.",
++		);
++
++		if delivered == 0 && discarded > 0 {
++			log::debug!(
++				target: "gossip",
++				"{}: message for {topic} from {:?} discarded for all {discarded} subscriber(s), \
++				 whose buffers are full; forgetting it.",
++				self.protocol,
++				message.notification.sender,
++			);
++			self.state_machine.forget_incoming(&message);
++		}
++	}
+ }
+ 
+ impl<B: BlockT> Future for GossipEngine<B> {
+@@ -197,138 +288,54 @@ impl<B: BlockT> Future for GossipEngine<B> {
+ 
+ 	fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+ 		let this = &mut *self;
++		let mut budget = MAX_INBOUND_EVENTS_PER_POLL;
++
++		loop {
++			if budget == 0 {
++				// There may be more events ready: make sure the engine is polled again without
++				// waiting for a new one.
++				cx.waker().wake_by_ref();
++				break;
++			}
+ 
+-		'outer: loop {
+-			match &mut this.forwarding_state {
+-				ForwardingState::Idle => {
+-					let next_notification_event =
+-						this.notification_service.next_event().poll_unpin(cx);
+-					let sync_event_stream = this.sync_event_stream.poll_next_unpin(cx);
+-
+-					if next_notification_event.is_pending() && sync_event_stream.is_pending() {
+-						break;
+-					}
+-
+-					match next_notification_event {
+-						Poll::Ready(Some(event)) => match event {
+-							NotificationEvent::ValidateInboundSubstream {
+-								peer,
+-								handshake,
+-								result_tx,
+-								..
+-							} => {
+-								// only accept peers whose role can be determined
+-								let result = this
+-									.network
+-									.peer_role(peer, handshake)
+-									.map_or(ValidationResult::Reject, |_| ValidationResult::Accept);
+-								let _ = result_tx.send(result);
+-							},
+-							NotificationEvent::NotificationStreamOpened {
+-								peer, handshake, ..
+-							} => {
+-								if let Some(role) = this.network.peer_role(peer, handshake) {
+-									this.state_machine.new_peer(
+-										&mut this.notification_service,
+-										peer,
+-										role,
+-									);
+-								} else {
+-									log::debug!(target: "gossip", "role for {peer} couldn't be determined");
+-								}
+-							},
+-							NotificationEvent::NotificationStreamClosed { peer } => {
+-								this.state_machine
+-									.peer_disconnected(&mut this.notification_service, peer);
+-							},
+-							NotificationEvent::NotificationReceived { peer, notification } => {
+-								let to_forward = this.state_machine.on_incoming(
+-									&mut *this.network,
+-									&mut this.notification_service,
+-									peer,
+-									vec![notification],
+-								);
+-								this.forwarding_state = ForwardingState::Busy(to_forward.into());
+-							},
+-						},
+-						// The network event stream closed. Do the same for [`GossipValidator`].
+-						Poll::Ready(None) => {
+-							self.is_terminated = true;
+-							return Poll::Ready(());
+-						},
+-						Poll::Pending => {},
+-					}
++			let mut progress = false;
+ 
+-					match sync_event_stream {
+-						Poll::Ready(Some(event)) => match event {
+-							SyncEvent::PeerConnected { peer_id: remote, roles: _ } => {
+-								this.network.add_set_reserved(remote, this.protocol.clone())
+-							},
+-							SyncEvent::PeerDisconnected(remote) => {
+-								this.network.remove_set_reserved(remote, this.protocol.clone())
+-							},
+-						},
+-						// The sync event stream closed. Do the same for [`GossipValidator`].
+-						Poll::Ready(None) => {
+-							self.is_terminated = true;
+-							return Poll::Ready(());
+-						},
+-						Poll::Pending => {},
+-					}
++			// The future is dropped right away, which doesn't lose any event.
++			let next_notification_event = this.notification_service.next_event().poll_unpin(cx);
++			match next_notification_event {
++				Poll::Ready(Some(event)) => {
++					budget -= 1;
++					progress = true;
++					this.on_notification_event(event);
+ 				},
+-				ForwardingState::Busy(to_forward) => {
+-					let (topic, notification) = match to_forward.pop_front() {
+-						Some(n) => n,
+-						None => {
+-							this.forwarding_state = ForwardingState::Idle;
+-							continue;
+-						},
+-					};
+-
+-					let sinks = match this.message_sinks.get_mut(&topic) {
+-						Some(sinks) => sinks,
+-						None => continue,
+-					};
+-
+-					// Make sure all sinks for the given topic are ready.
+-					for sink in sinks.iter_mut() {
+-						match sink.poll_ready(cx) {
+-							Poll::Ready(Ok(())) => {},
+-							// Receiver has been dropped. Ignore for now, filtered out in (1).
+-							Poll::Ready(Err(_)) => {},
+-							Poll::Pending => {
+-								// Push back onto queue for later.
+-								to_forward.push_front((topic, notification));
+-								break 'outer;
+-							},
+-						}
+-					}
+-
+-					// Filter out all closed sinks.
+-					sinks.retain(|sink| !sink.is_closed()); // (1)
++				// The network event stream closed. Do the same for [`GossipValidator`].
++				Poll::Ready(None) => {
++					this.is_terminated = true;
++					return Poll::Ready(());
++				},
++				Poll::Pending => {},
++			}
+ 
+-					if sinks.is_empty() {
+-						this.message_sinks.remove(&topic);
+-						continue;
+-					}
++			if budget == 0 {
++				continue;
++			}
+ 
+-					trace!(
+-						target: "gossip",
+-						"Pushing consensus message to sinks for {}.", topic,
+-					);
+-
+-					// Send the notification on each sink.
+-					for sink in sinks {
+-						match sink.start_send(notification.clone()) {
+-							Ok(()) => {},
+-							Err(e) if e.is_full() => {
+-								unreachable!("Previously ensured that all sinks are ready; qed.")
+-							},
+-							// Receiver got dropped. Will be removed in next iteration (See (1)).
+-							Err(_) => {},
+-						}
+-					}
++			match this.sync_event_stream.poll_next_unpin(cx) {
++				Poll::Ready(Some(event)) => {
++					budget -= 1;
++					progress = true;
++					this.on_sync_event(event);
++				},
++				// The sync event stream closed. Do the same for [`GossipValidator`].
++				Poll::Ready(None) => {
++					this.is_terminated = true;
++					return Poll::Ready(());
+ 				},
++				Poll::Pending => {},
++			}
++
++			if !progress {
++				break;
+ 			}
+ 		}
+ 
+@@ -365,7 +372,9 @@ mod tests {
+ 	use quickcheck::{Arbitrary, Gen, QuickCheck};
+ 	use sc_network::{
+ 		config::MultiaddrWithPeerId,
+-		service::traits::{Direction, MessageSink, NotificationEvent},
++		service::traits::{
++			Direction, MessageSink, NotificationEvent, ValidationResult as NetworkValidationResult,
++		},
+ 		Event, NetworkBlock, NetworkEventStream, NetworkPeers, NotificationService, Roles,
+ 	};
+ 	use sc_network_common::role::ObservedRole;
+@@ -382,7 +391,16 @@ mod tests {
+ 	use substrate_test_runtime_client::runtime::Block;
+ 
+ 	#[derive(Clone, Default)]
+-	struct TestNetwork {}
++	struct TestNetwork {
++		inner: Arc<Mutex<TestNetworkInner>>,
++	}
++
++	#[derive(Clone, Default)]
++	struct TestNetworkInner {
++		peer_reports: Vec<(PeerId, ReputationChange)>,
++		/// Changes of the reserved set: whether the peer is added, and the peer.
++		reserved_set_changes: Vec<(bool, PeerId)>,
++	}
+ 
+ 	#[async_trait::async_trait]
+ 	impl NetworkPeers for TestNetwork {
+@@ -398,7 +416,9 @@ mod tests {
+ 			unimplemented!();
+ 		}
+ 
+-		fn report_peer(&self, _peer_id: PeerId, _cost_benefit: ReputationChange) {}
++		fn report_peer(&self, peer_id: PeerId, cost_benefit: ReputationChange) {
++			self.inner.lock().unwrap().peer_reports.push((peer_id, cost_benefit));
++		}
+ 
+ 		fn peer_reputation(&self, _peer_id: &PeerId) -> i32 {
+ 			unimplemented!()
+@@ -435,17 +455,24 @@ mod tests {
+ 		fn add_peers_to_reserved_set(
+ 			&self,
+ 			_protocol: ProtocolName,
+-			_peers: HashSet<Multiaddr>,
++			peers: HashSet<Multiaddr>,
+ 		) -> Result<(), String> {
+-			unimplemented!();
++			let mut inner = self.inner.lock().unwrap();
++			for peer in peers {
++				let peer = PeerId::try_from_multiaddr(&peer).expect("address of a peer");
++				inner.reserved_set_changes.push((true, peer));
++			}
++			Ok(())
+ 		}
+ 
+ 		fn remove_peers_from_reserved_set(
+ 			&self,
+ 			_protocol: ProtocolName,
+-			_peers: Vec<PeerId>,
++			peers: Vec<PeerId>,
+ 		) -> Result<(), String> {
+-			unimplemented!();
++			let mut inner = self.inner.lock().unwrap();
++			inner.reserved_set_changes.extend(peers.into_iter().map(|peer| (false, peer)));
++			Ok(())
+ 		}
+ 
+ 		fn sync_num_connected(&self) -> usize {
+@@ -534,9 +561,8 @@ mod tests {
+ 			unimplemented!();
+ 		}
+ 
+-		fn send_sync_notification(&mut self, _peer: &PeerId, _notification: Vec<u8>) {
+-			unimplemented!();
+-		}
++		// Messages are periodically rebroadcast, which tests may run long enough to see.
++		fn send_sync_notification(&mut self, _peer: &PeerId, _notification: Vec<u8>) {}
+ 
+ 		async fn send_async_notification(
+ 			&mut self,
+@@ -687,20 +713,17 @@ mod tests {
+ 	}
+ 
+ 	#[test]
+-	fn forwarding_to_different_size_and_topic_channels() {
++	fn forwarding_to_subscribers_of_different_topics() {
+ 		#[derive(Clone, Debug)]
+-		struct ChannelLengthAndTopic {
+-			length: usize,
++		struct SubscriberTopic {
+ 			topic: H256,
+ 		}
+ 
+-		impl Arbitrary for ChannelLengthAndTopic {
++		impl Arbitrary for SubscriberTopic {
+ 			fn arbitrary(g: &mut Gen) -> Self {
+-				let possible_length = (0..100).collect::<Vec<usize>>();
+ 				let possible_topics = (0..10).collect::<Vec<u64>>();
+ 				Self {
+-					length: *g.choose(&possible_length).unwrap(),
+-					// Make sure channel topics and message topics overlap by choosing a small
++					// Make sure subscriber topics and message topics overlap by choosing a small
+ 					// range.
+ 					topic: H256::from_low_u64_ne(*g.choose(&possible_topics).unwrap()),
+ 				}
+@@ -716,7 +739,7 @@ mod tests {
+ 			fn arbitrary(g: &mut Gen) -> Self {
+ 				let possible_topics = (0..10).collect::<Vec<u64>>();
+ 				Self {
+-					// Make sure channel topics and message topics overlap by choosing a small
++					// Make sure subscriber topics and message topics overlap by choosing a small
+ 					// range.
+ 					topic: H256::from_low_u64_ne(*g.choose(&possible_topics).unwrap()),
+ 				}
+@@ -738,7 +761,7 @@ mod tests {
+ 			}
+ 		}
+ 
+-		fn prop(channels: Vec<ChannelLengthAndTopic>, notifications: Vec<Vec<Message>>) {
++		fn prop(subscribers: Vec<SubscriberTopic>, notifications: Vec<Vec<Message>>) {
+ 			let protocol = ProtocolName::from("/my_protocol");
+ 			let remote_peer = PeerId::random();
+ 			let network = TestNetwork::default();
+@@ -746,13 +769,11 @@ mod tests {
+ 			let (mut tx, rx) = unbounded();
+ 			let notification_service = Box::new(TestNotificationService { rx });
+ 
+-			let num_channels_per_topic = channels.iter().fold(
+-				HashMap::new(),
+-				|mut acc, ChannelLengthAndTopic { topic, .. }| {
++			let num_subscribers_per_topic =
++				subscribers.iter().fold(HashMap::new(), |mut acc, SubscriberTopic { topic }| {
+ 					acc.entry(topic).and_modify(|e| *e += 1).or_insert(1);
+ 					acc
+-				},
+-			);
++				});
+ 
+ 			let expected_msgs_per_topic_all_chan = notifications
+ 				.iter()
+@@ -763,10 +784,12 @@ mod tests {
+ 					acc
+ 				})
+ 				.into_iter()
+-				// Messages are cloned for each channel with the corresponding topic, thus multiply
+-				// with the amount of channels per topic. If there is no channel for a given topic,
+-				// don't expect any messages for the topic to be received.
+-				.map(|(topic, num)| (topic, num_channels_per_topic.get(&topic).unwrap_or(&0) * num))
++				// Messages are cloned for each subscriber of the corresponding topic, thus
++				// multiply with the amount of subscribers per topic. If there is no subscriber
++				// for a given topic, don't expect any messages for the topic to be received.
++				.map(|(topic, num)| {
++					(topic, num_subscribers_per_topic.get(&topic).unwrap_or(&0) * num)
++				})
+ 				.collect::<HashMap<H256, _>>();
+ 
+ 			let mut gossip_engine = GossipEngine::<Block>::new(
+@@ -778,25 +801,11 @@ mod tests {
+ 				None,
+ 			);
+ 
+-			// Create channels.
+-			let (txs, mut rxs) = channels
++			// Create subscribers.
++			let mut rxs = subscribers
+ 				.iter()
+-				.map(|ChannelLengthAndTopic { length, topic }| (*topic, channel(*length)))
+-				.fold((vec![], vec![]), |mut acc, (topic, (tx, rx))| {
+-					acc.0.push((topic, tx));
+-					acc.1.push((topic, rx));
+-					acc
+-				});
+-
+-			// Insert sender sides into `gossip_engine`.
+-			for (topic, tx) in txs {
+-				match gossip_engine.message_sinks.get_mut(&topic) {
+-					Some(entry) => entry.push(tx),
+-					None => {
+-						gossip_engine.message_sinks.insert(topic, vec![tx]);
+-					},
+-				}
+-			}
++				.map(|SubscriberTopic { topic }| (*topic, gossip_engine.messages_for(*topic)))
++				.collect::<Vec<_>>();
+ 
+ 			// Register the remote peer.
+ 			tx.start_send(NotificationEvent::NotificationStreamOpened {
+@@ -808,6 +817,7 @@ mod tests {
+ 			.unwrap();
+ 
+ 			// Send messages into the network event stream.
++			let mut num_events = 1;
+ 			for (i_notification, messages) in notifications.iter().enumerate() {
+ 				let messages: Vec<Vec<u8>> = messages
+ 					.into_iter()
+@@ -832,14 +842,16 @@ mod tests {
+ 						notification: message,
+ 					})
+ 					.unwrap();
++					num_events += 1;
+ 				}
+ 			}
+ 
+ 			let mut received_msgs_per_topic_all_chan = HashMap::<H256, _>::new();
+ 
+-			// Poll both gossip engine and each receiver and track the amount of received messages.
++			// Poll the gossip engine and read every receiver after each poll, which guarantees
++			// they receive every message.
+ 			block_on(poll_fn(|cx| {
+-				loop {
++				for _ in 0..num_events / MAX_INBOUND_EVENTS_PER_POLL + 2 {
+ 					if let Poll::Ready(()) = gossip_engine.poll_unpin(cx) {
+ 						unreachable!(
+ 							"Event stream sender side is not dropped, thus gossip engine does not \
+@@ -847,27 +859,22 @@ mod tests {
+ 						);
+ 					}
+ 
+-					let mut progress = false;
+-
+ 					for (topic, rx) in rxs.iter_mut() {
+-						match rx.poll_next_unpin(cx) {
+-							Poll::Ready(Some(_)) => {
+-								progress = true;
+-								received_msgs_per_topic_all_chan
+-									.entry(*topic)
+-									.and_modify(|e| *e += 1)
+-									.or_insert(1);
+-							},
+-							Poll::Ready(None) => {
+-								unreachable!("Sender side of channel is never dropped")
+-							},
+-							Poll::Pending => {},
++						loop {
++							match rx.poll_next_unpin(cx) {
++								Poll::Ready(Some(_)) => {
++									received_msgs_per_topic_all_chan
++										.entry(*topic)
++										.and_modify(|e| *e += 1)
++										.or_insert(1);
++								},
++								Poll::Ready(None) => {
++									unreachable!("Sender side of channel is never dropped")
++								},
++								Poll::Pending => break,
++							}
+ 						}
+ 					}
+-
+-					if !progress {
+-						break;
+-					}
+ 				}
+ 				Poll::Ready(())
+ 			}));
+@@ -879,7 +886,7 @@ mod tests {
+ 					expected_num,
+ 				);
+ 			}
+-			for (received_topic, received_num) in expected_msgs_per_topic_all_chan.iter() {
++			for (received_topic, received_num) in received_msgs_per_topic_all_chan.iter() {
+ 				assert_eq!(
+ 					expected_msgs_per_topic_all_chan.get(&received_topic).unwrap_or(&0),
+ 					received_num,
+@@ -890,10 +897,463 @@ mod tests {
+ 		// Past regressions.
+ 		prop(vec![], vec![vec![Message { topic: H256::default() }]]);
+ 		prop(
+-			vec![ChannelLengthAndTopic { length: 71, topic: H256::default() }],
++			vec![SubscriberTopic { topic: H256::default() }],
+ 			vec![vec![Message { topic: H256::default() }]],
+ 		);
+ 
+ 		QuickCheck::new().quickcheck(prop as fn(_, _))
+ 	}
++
++	/// Validator keeping every message under the topic in its first byte, and recording the
++	/// connections and disconnections of peers it's told about.
++	#[derive(Default)]
++	struct RecordingValidator {
++		/// Whether the peer connected or disconnected, and the peer.
++		peer_events: Mutex<Vec<(bool, PeerId)>>,
++	}
++
++	impl Validator<Block> for RecordingValidator {
++		fn new_peer(
++			&self,
++			_context: &mut dyn ValidatorContext<Block>,
++			who: &PeerId,
++			_role: ObservedRole,
++		) {
++			self.peer_events.lock().unwrap().push((true, *who));
++		}
++
++		fn peer_disconnected(&self, _context: &mut dyn ValidatorContext<Block>, who: &PeerId) {
++			self.peer_events.lock().unwrap().push((false, *who));
++		}
++
++		fn validate(
++			&self,
++			_context: &mut dyn ValidatorContext<Block>,
++			_sender: &PeerId,
++			data: &[u8],
++		) -> ValidationResult<H256> {
++			ValidationResult::ProcessAndKeep(topic(data[0]))
++		}
++	}
++
++	fn topic(id: u8) -> H256 {
++		H256::from_low_u64_be(id.into())
++	}
++
++	/// Message of the topic `topic`, made unique by `id`.
++	fn message(topic: u8, id: u32) -> Vec<u8> {
++		let mut message = vec![topic];
++		message.extend(id.to_le_bytes());
++		message
++	}
++
++	struct TestEngine {
++		engine: GossipEngine<Block>,
++		notifications: UnboundedSender<NotificationEvent>,
++		sync: TestSync,
++		network: TestNetwork,
++		validator: Arc<RecordingValidator>,
++		waker: Arc<CountingWaker>,
++	}
++
++	impl TestEngine {
++		fn new() -> Self {
++			let network = TestNetwork::default();
++			let sync = TestSync::default();
++			let (notifications, rx) = unbounded();
++			let validator = Arc::new(RecordingValidator::default());
++			let engine = GossipEngine::<Block>::new(
++				network.clone(),
++				sync.clone(),
++				Box::new(TestNotificationService { rx }),
++				"/my_protocol",
++				validator.clone(),
++				None,
++			);
++			Self { engine, notifications, sync, network, validator, waker: Default::default() }
++		}
++
++		fn notify(&self, event: NotificationEvent) {
++			self.notifications.unbounded_send(event).unwrap();
++		}
++
++		fn sync_event(&self, event: SyncEvent) {
++			self.sync.inner.lock().unwrap().event_senders[0].unbounded_send(event).unwrap();
++		}
++
++		fn connect(&self, peer: PeerId) {
++			self.notify(NotificationEvent::NotificationStreamOpened {
++				peer,
++				direction: Direction::Inbound,
++				negotiated_fallback: None,
++				handshake: Roles::FULL.encode(),
++			});
++		}
++
++		fn receive(&self, peer: PeerId, message: Vec<u8>) {
++			self.notify(NotificationEvent::NotificationReceived { peer, notification: message });
++		}
++
++		/// Poll the engine once, which never terminates it.
++		fn poll(&mut self) {
++			let waker = futures::task::waker_ref(&self.waker);
++			let mut cx = Context::from_waker(&waker);
++			assert!(self.engine.poll_unpin(&mut cx).is_pending());
++		}
++
++		/// Poll the engine until it has taken every inbound event sent so far.
++		fn poll_until_idle(&mut self) {
++			loop {
++				let woken = self.waker.count();
++				self.poll();
++				if self.waker.count() == woken {
++					break;
++				}
++			}
++		}
++
++		fn reputation_changes(&self, peer: PeerId) -> Vec<i32> {
++			let inner = self.network.inner.lock().unwrap();
++			inner
++				.peer_reports
++				.iter()
++				.filter(|(p, _)| *p == peer)
++				.map(|(_, r)| r.value)
++				.collect()
++		}
++
++		fn retained(&mut self, id: u8) -> Vec<Vec<u8>> {
++			self.engine.state_machine.messages_for(topic(id)).map(|n| n.message).collect()
++		}
++	}
++
++	/// Waker counting how many times it's woken.
++	#[derive(Default)]
++	struct CountingWaker(std::sync::atomic::AtomicUsize);
++
++	impl CountingWaker {
++		fn count(&self) -> usize {
++			self.0.load(std::sync::atomic::Ordering::SeqCst)
++		}
++	}
++
++	impl futures::task::ArcWake for CountingWaker {
++		fn wake_by_ref(arc_self: &Arc<Self>) {
++			arc_self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++		}
++	}
++
++	/// Read the messages `rx` holds.
++	fn read(rx: &mut Receiver<TopicNotification>) -> Vec<TopicNotification> {
++		std::iter::from_fn(|| rx.try_recv().ok()).collect()
++	}
++
++	#[test]
++	fn poll_takes_at_most_1024_inbound_events_and_wakes_itself_if_more_may_remain() {
++		let mut test = TestEngine::new();
++
++		let mut validations = Vec::new();
++		for _ in 0..1_500 {
++			let (result_tx, result_rx) = tokio::sync::oneshot::channel();
++			test.notify(NotificationEvent::ValidateInboundSubstream {
++				peer: PeerId::random(),
++				handshake: Roles::FULL.encode(),
++				result_tx,
++			});
++			validations.push(result_rx);
++			test.sync_event(SyncEvent::PeerConnected {
++				peer_id: PeerId::random(),
++				roles: Roles::FULL,
++			});
++		}
++
++		let mut num_answered = 0;
++		let mut num_taken = |test: &TestEngine| {
++			validations.retain_mut(|rx| match rx.try_recv() {
++				Ok(result) => {
++					assert_eq!(result, NetworkValidationResult::Accept);
++					num_answered += 1;
++					false
++				},
++				Err(_) => true,
++			});
++			num_answered + test.network.inner.lock().unwrap().reserved_set_changes.len()
++		};
++
++		test.poll();
++		assert_eq!(num_taken(&test), 1024);
++		assert_eq!(test.waker.count(), 1);
++
++		test.poll();
++		assert_eq!(num_taken(&test), 2048);
++		assert_eq!(test.waker.count(), 2);
++
++		// The remaining events are taken, and there's nothing left to wake the engine for.
++		test.poll();
++		assert_eq!(num_taken(&test), 3000);
++		assert_eq!(test.waker.count(), 2);
++		assert!(test
++			.network
++			.inner
++			.lock()
++			.unwrap()
++			.reserved_set_changes
++			.iter()
++			.all(|(added, _)| *added));
++
++		// A new event wakes it up.
++		test.sync_event(SyncEvent::PeerDisconnected(PeerId::random()));
++		assert_eq!(test.waker.count(), 3);
++	}
++
++	#[test]
++	fn subscribers_that_never_read_do_not_hold_the_engine_back() {
++		let mut test = TestEngine::new();
++		let mut idle = (0..3).map(|_| test.engine.messages_for(topic(1))).collect::<Vec<_>>();
++		let mut reader = test.engine.messages_for(topic(1));
++		let mut other_reader = test.engine.messages_for(topic(2));
++		let (peer1, peer2) = (PeerId::random(), PeerId::random());
++		test.connect(peer1);
++		test.connect(peer2);
++
++		let mut expected = Vec::new();
++		let mut validations = Vec::new();
++		let mut lifecycle_peers = Vec::new();
++		let mut sync_peers = Vec::new();
++		for i in 0..5_000u32 {
++			let sender = if i % 3 == 0 { peer2 } else { peer1 };
++			test.receive(sender, message(1, i));
++			expected.push(TopicNotification { message: message(1, i), sender: Some(sender) });
++
++			if i % 4 == 0 {
++				// A copy from the other peer, which isn't delivered again.
++				test.receive(if sender == peer1 { peer2 } else { peer1 }, message(1, i));
++			}
++
++			if i % 100 == 0 {
++				let (result_tx, result_rx) = tokio::sync::oneshot::channel();
++				test.notify(NotificationEvent::ValidateInboundSubstream {
++					peer: PeerId::random(),
++					handshake: Roles::FULL.encode(),
++					result_tx,
++				});
++				validations.push(result_rx);
++
++				let peer = PeerId::random();
++				test.connect(peer);
++				test.notify(NotificationEvent::NotificationStreamClosed { peer });
++				lifecycle_peers.push(peer);
++
++				let peer = PeerId::random();
++				test.sync_event(SyncEvent::PeerConnected { peer_id: peer, roles: Roles::FULL });
++				test.sync_event(SyncEvent::PeerDisconnected(peer));
++				sync_peers.push(peer);
++			}
++		}
++		test.receive(peer1, message(2, 0));
++
++		// Read after every poll.
++		let mut received = Vec::new();
++		loop {
++			let woken = test.waker.count();
++			test.poll();
++			received.extend(read(&mut reader));
++			if test.waker.count() == woken {
++				break;
++			}
++		}
++
++		// The subscriber that reads gets every message exactly once, in order.
++		assert_eq!(received, expected);
++		assert_eq!(
++			read(&mut other_reader),
++			vec![TopicNotification { message: message(2, 0), sender: Some(peer1) }]
++		);
++
++		// Those that never read get as many as they can hold.
++		for idle in &mut idle {
++			assert_eq!(read(idle), expected[..SUBSCRIBER_BUFFER_SIZE].to_vec());
++		}
++
++		// Meanwhile, every other event was handled.
++		for mut validation in validations {
++			assert_eq!(validation.try_recv(), Ok(NetworkValidationResult::Accept));
++		}
++		let expected_peer_events = [(true, peer1), (true, peer2)]
++			.into_iter()
++			.chain(lifecycle_peers.iter().flat_map(|peer| [(true, *peer), (false, *peer)]))
++			.collect::<Vec<_>>();
++		assert_eq!(*test.validator.peer_events.lock().unwrap(), expected_peer_events);
++		let expected_reserved_set_changes = sync_peers
++			.iter()
++			.flat_map(|peer| [(true, *peer), (false, *peer)])
++			.collect::<Vec<_>>();
++		assert_eq!(
++			test.network.inner.lock().unwrap().reserved_set_changes,
++			expected_reserved_set_changes
++		);
++
++		// Every message is retained, whether or not every subscriber got it.
++		assert_eq!(test.retained(1).len(), 5_000);
++	}
++
++	#[test]
++	fn subscriber_that_never_reads_holds_its_initial_messages_and_1024_more() {
++		let mut test = TestEngine::new();
++		let peer = PeerId::random();
++		test.connect(peer);
++		for i in 0..10 {
++			test.receive(peer, message(1, i));
++		}
++		test.poll_until_idle();
++
++		let mut idle = test.engine.messages_for(topic(1));
++		let mut reader = test.engine.messages_for(topic(1));
++		for i in 10..3_000 {
++			test.receive(peer, message(1, i));
++		}
++
++		let mut received = Vec::new();
++		loop {
++			let woken = test.waker.count();
++			test.poll();
++			received.extend(read(&mut reader).into_iter().map(|n| n.message));
++			if test.waker.count() == woken {
++				break;
++			}
++		}
++
++		assert_eq!(received, (0..3_000).map(|i| message(1, i)).collect::<Vec<_>>());
++		assert_eq!(
++			read(&mut idle).into_iter().map(|n| n.message).collect::<Vec<_>>(),
++			(0..10 + 1024).map(|i| message(1, i)).collect::<Vec<_>>(),
++		);
++	}
++
++	#[test]
++	fn message_discarded_for_every_subscriber_is_treated_as_never_received() {
++		let mut test = TestEngine::new();
++		let mut full = test.engine.messages_for(topic(1));
++		let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
++		test.connect(peer_a);
++		test.connect(peer_b);
++		for i in 0..SUBSCRIBER_BUFFER_SIZE as u32 {
++			test.receive(peer_a, message(1, i));
++		}
++		test.poll_until_idle();
++
++		// Discarded for the only subscriber: neither retained nor known.
++		let discarded = message(1, u32::MAX);
++		test.receive(peer_a, discarded.clone());
++		test.poll_until_idle();
++		assert!(!test.retained(1).contains(&discarded));
++
++		// So a later copy, even from the same peer, is processed as new without penalizing it.
++		test.receive(peer_a, discarded.clone());
++		test.poll_until_idle();
++		assert!(!test.retained(1).contains(&discarded));
++		assert_eq!(test.reputation_changes(peer_a).len(), SUBSCRIBER_BUFFER_SIZE + 2);
++		assert!(test.reputation_changes(peer_a).iter().all(|value| *value > 0));
++
++		// Once there's room, a later copy is delivered, and retained.
++		assert_eq!(full.try_recv().unwrap().message, message(1, 0));
++		test.receive(peer_b, discarded.clone());
++		test.poll_until_idle();
++		assert!(test.retained(1).contains(&discarded));
++		assert_eq!(test.reputation_changes(peer_b), vec![test.reputation_changes(peer_a)[0]]);
++
++		// Delivered messages remain known: copies aren't delivered again. `peer_a` never had its
++		// copy received, while `peer_b` sent it twice.
++		read(&mut full);
++		test.receive(peer_a, discarded.clone());
++		test.receive(peer_b, discarded.clone());
++		test.poll_until_idle();
++		assert!(read(&mut full).is_empty());
++		assert!(test.reputation_changes(peer_a).iter().all(|value| *value > 0));
++		assert_eq!(test.reputation_changes(peer_b).len(), 2);
++		assert!(test.reputation_changes(peer_b)[1] < 0);
++
++		// New subscribers get the delivered message, once.
++		let mut late = test.engine.messages_for(topic(1));
++		let late_messages = read(&mut late);
++		assert_eq!(late_messages.iter().filter(|n| n.message == discarded).count(), 1);
++		assert_eq!(late_messages.len(), SUBSCRIBER_BUFFER_SIZE + 1);
++	}
++
++	#[test]
++	fn message_delivered_to_some_subscribers_is_known_and_retained() {
++		let mut test = TestEngine::new();
++		let mut full = test.engine.messages_for(topic(1));
++		let mut reader = test.engine.messages_for(topic(1));
++		let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
++		test.connect(peer_a);
++		test.connect(peer_b);
++		for i in 0..SUBSCRIBER_BUFFER_SIZE as u32 {
++			test.receive(peer_a, message(1, i));
++		}
++		test.poll_until_idle();
++		read(&mut reader);
++
++		let delivered = message(1, u32::MAX);
++		test.receive(peer_a, delivered.clone());
++		test.receive(peer_b, delivered.clone());
++		test.poll_until_idle();
++
++		assert_eq!(
++			read(&mut reader),
++			vec![TopicNotification { message: delivered.clone(), sender: Some(peer_a) }]
++		);
++		assert!(test.retained(1).contains(&delivered));
++		assert_eq!(read(&mut full).len(), SUBSCRIBER_BUFFER_SIZE);
++	}
++
++	#[test]
++	fn message_of_a_topic_without_subscribers_is_retained() {
++		let mut test = TestEngine::new();
++		let peer = PeerId::random();
++		test.connect(peer);
++		test.receive(peer, message(1, 0));
++		test.poll_until_idle();
++
++		assert_eq!(test.retained(1), vec![message(1, 0)]);
++	}
++
++	#[test]
++	fn new_subscriber_reads_every_retained_message() {
++		let mut test = TestEngine::new();
++		let peer = PeerId::random();
++		test.connect(peer);
++		for i in 0..5_000 {
++			test.receive(peer, message(1, i));
++		}
++		test.poll_until_idle();
++
++		let mut subscriber = test.engine.messages_for(topic(1));
++		assert_eq!(
++			read(&mut subscriber).into_iter().map(|n| n.message).collect::<Vec<_>>(),
++			(0..5_000).map(|i| message(1, i)).collect::<Vec<_>>(),
++		);
++
++		// And then receives new ones.
++		test.receive(peer, message(1, 5_000));
++		test.poll_until_idle();
++		assert_eq!(
++			read(&mut subscriber).into_iter().map(|n| n.message).collect::<Vec<_>>(),
++			vec![message(1, 5_000)],
++		);
++	}
++
++	#[test]
++	fn dropped_subscribers_are_forgotten() {
++		let mut test = TestEngine::new();
++		let peer = PeerId::random();
++		test.connect(peer);
++		drop(test.engine.messages_for(topic(1)));
++		test.receive(peer, message(1, 0));
++		test.poll_until_idle();
++
++		// The message isn't discarded for the dropped subscriber, so it's retained.
++		assert!(test.engine.message_sinks.is_empty());
++		assert_eq!(test.retained(1), vec![message(1, 0)]);
++	}
+ }
+diff --git a/substrate/client/network-gossip/src/state_machine.rs b/substrate/client/network-gossip/src/state_machine.rs
+index 8a850fa4d5c..ad5c0b56b54 100644
+--- a/substrate/client/network-gossip/src/state_machine.rs
++++ b/substrate/client/network-gossip/src/state_machine.rs
+@@ -64,6 +64,25 @@ pub struct TopicNotification {
+ 	pub sender: Option<PeerId>,
+ }
+ 
++/// New and valid message received from a peer, to be forwarded to the upper layers.
++#[derive(Debug)]
++pub struct IncomingMessage<B: BlockT> {
++	/// Topic of the message.
++	pub topic: B::Hash,
++
++	/// The message and its sender.
++	pub notification: TopicNotification,
++
++	/// Hash of the message.
++	message_hash: B::Hash,
++
++	/// Number of copies of the message retained while it was received.
++	num_retained: usize,
++
++	/// Whether the sender was known to have the message before it was received.
++	sender_knew_message: bool,
++}
++
+ struct MessageEntry<B: BlockT> {
+ 	message_hash: B::Hash,
+ 	topic: B::Hash,
+@@ -363,7 +382,7 @@ impl<B: BlockT> ConsensusGossip<B> {
+ 		notification_service: &mut Box<dyn NotificationService>,
+ 		who: PeerId,
+ 		messages: Vec<Vec<u8>>,
+-	) -> Vec<(B::Hash, TopicNotification)> {
++	) -> Vec<IncomingMessage<B>> {
+ 		let mut to_forward = vec![];
+ 
+ 		if !messages.is_empty() {
+@@ -398,6 +417,10 @@ impl<B: BlockT> ConsensusGossip<B> {
+ 				continue;
+ 			}
+ 
++			let num_messages_before = self.messages.len();
++			let sender_knew_message =
++				self.peers.get(&who).is_some_and(|p| p.known_messages.contains(&message_hash));
++
+ 			// validate the message
+ 			let validation = {
+ 				let validator = self.validator.clone();
+@@ -434,17 +457,57 @@ impl<B: BlockT> ConsensusGossip<B> {
+ 
+ 			network.report_peer(who, rep::GOSSIP_SUCCESS);
+ 			peer.known_messages.insert(message_hash);
+-			to_forward
+-				.push((topic, TopicNotification { message: message.clone(), sender: Some(who) }));
++			let notification = TopicNotification { message: message.clone(), sender: Some(who) };
+ 
+ 			if keep {
+ 				self.register_message_hashed(message_hash, topic, message, Some(who));
+ 			}
++
++			// The validator may have registered the message too, by broadcasting it. Nothing is
++			// removed from `messages` meanwhile, so the new entries are at the end.
++			let num_retained = self.messages[num_messages_before..]
++				.iter()
++				.filter(|entry| entry.message_hash == message_hash)
++				.count();
++			to_forward.push(IncomingMessage {
++				topic,
++				notification,
++				message_hash,
++				num_retained,
++				sender_knew_message,
++			});
+ 		}
+ 
+ 		to_forward
+ 	}
+ 
++	/// Forget a message returned by [`Self::on_incoming`], as if it had never been received: it's
++	/// no longer retained nor known, so a later copy is processed as new, and the sender isn't
++	/// penalized for sending it again.
++	///
++	/// Meant to be called right after [`Self::on_incoming`], before any other message is received.
++	pub fn forget_incoming(&mut self, message: &IncomingMessage<B>) {
++		let message_hash = &message.message_hash;
++		self.known_messages.remove(message_hash);
++
++		for _ in 0..message.num_retained {
++			// The copies retained while the message was received are the latest ones.
++			match self.messages.iter().rposition(|entry| entry.message_hash == *message_hash) {
++				Some(index) => {
++					self.messages.remove(index);
++				},
++				None => break,
++			}
++		}
++
++		if !message.sender_knew_message {
++			let sender = message.notification.sender.and_then(|sender| self.peers.get_mut(&sender));
++			if let Some(peer) = sender {
++				peer.known_messages.remove(message_hash);
++			}
++		}
++	}
++
+ 	/// Send all messages with given topic to a peer.
+ 	pub fn send_topic(
+ 		&mut self,
+@@ -1055,4 +1118,85 @@ mod tests {
+ 		assert!(consensus.messages.is_empty());
+ 		assert!(network.inner.lock().unwrap().peer_reports.is_empty());
+ 	}
++
++	#[test]
++	fn forgotten_message_is_neither_retained_nor_known() {
++		// Like GRANDPA, which re-broadcasts every message it keeps.
++		struct BroadcastAndKeep;
++		impl Validator<Block> for BroadcastAndKeep {
++			fn validate(
++				&self,
++				context: &mut dyn ValidatorContext<Block>,
++				_sender: &PeerId,
++				data: &[u8],
++			) -> ValidationResult<H256> {
++				context.broadcast_message(H256::default(), data.to_vec(), false);
++				ValidationResult::ProcessAndKeep(H256::default())
++			}
++		}
++
++		let mut consensus =
++			ConsensusGossip::<Block>::new(Arc::new(BroadcastAndKeep), "/foo".into(), None);
++		let mut network = NoOpNetwork::default();
++		let mut notification_service: Box<dyn NotificationService> =
++			Box::new(NoOpNotificationService::default());
++
++		let peer_id = PeerId::random();
++		consensus.new_peer(&mut notification_service, peer_id, ObservedRole::Full);
++
++		// An older copy of another message is kept.
++		let kept = vec![4, 5, 6];
++		consensus.register_message(H256::default(), kept.clone());
++
++		let message = vec![1, 2, 3];
++		let message_hash = HashingFor::<Block>::hash(&message);
++		// Keeps the broadcast from sending it back, which `NoOpNotificationService` can't do. The
++		// peer is then known to have the message before it sends it.
++		consensus.peers.get_mut(&peer_id).unwrap().known_messages.insert(message_hash);
++
++		let incoming = consensus.on_incoming(
++			&mut network,
++			&mut notification_service,
++			peer_id,
++			vec![message.clone()],
++		);
++		assert_eq!(incoming.len(), 1);
++		assert_eq!(consensus.messages.len(), 2);
++
++		consensus.forget_incoming(&incoming[0]);
++		assert_eq!(
++			consensus.messages_for(H256::default()).map(|n| n.message).collect::<Vec<_>>(),
++			vec![kept]
++		);
++		assert!(consensus.known_messages.peek(&message_hash).is_none());
++		// The peer was known to have the message before sending it, which is kept.
++		assert!(consensus.peers[&peer_id].known_messages.contains(&message_hash));
++
++		// A later copy is processed as new, and the peer isn't penalized.
++		let incoming =
++			consensus.on_incoming(&mut network, &mut notification_service, peer_id, vec![message]);
++		assert_eq!(incoming.len(), 1);
++		assert!(network.inner.lock().unwrap().peer_reports.iter().all(|(_, r)| r.value > 0));
++	}
++
++	#[test]
++	fn forgotten_message_is_no_longer_known_to_its_sender() {
++		let mut consensus = ConsensusGossip::<Block>::new(Arc::new(AllowAll), "/foo".into(), None);
++		let mut network = NoOpNetwork::default();
++		let mut notification_service: Box<dyn NotificationService> =
++			Box::new(NoOpNotificationService::default());
++
++		let peer_id = PeerId::random();
++		consensus.new_peer(&mut notification_service, peer_id, ObservedRole::Full);
++
++		let message = vec![1, 2, 3];
++		let message_hash = HashingFor::<Block>::hash(&message);
++		let incoming =
++			consensus.on_incoming(&mut network, &mut notification_service, peer_id, vec![message]);
++		consensus.forget_incoming(&incoming[0]);
++
++		assert!(consensus.messages.is_empty());
++		assert!(consensus.known_messages.peek(&message_hash).is_none());
++		assert!(!consensus.peers[&peer_id].known_messages.contains(&message_hash));
++	}
+ }
+diff --git a/substrate/client/network/src/config.rs b/substrate/client/network/src/config.rs
+index 6e653ac83c5..d5b9e6350a5 100644
+--- a/substrate/client/network/src/config.rs
++++ b/substrate/client/network/src/config.rs
+@@ -24,7 +24,10 @@
+ pub use crate::{
+ 	discovery::DEFAULT_KADEMLIA_REPLICATION_FACTOR,
+ 	peer_store::PeerStoreProvider,
+-	protocol::{notification_service, NotificationsSink, ProtocolHandlePair},
++	protocol::{
++		notification_service, notification_service_with_limits, NotificationBufferLimits,
++		NotificationsSink, ProtocolHandlePair,
++	},
+ 	request_responses::{
+ 		IncomingRequest, OutgoingResponse, ProtocolConfig as RequestResponseConfig,
+ 	},
+diff --git a/substrate/client/network/src/protocol.rs b/substrate/client/network/src/protocol.rs
+index e3eb6d7b4cf..d6766e96977 100644
+--- a/substrate/client/network/src/protocol.rs
++++ b/substrate/client/network/src/protocol.rs
+@@ -46,7 +46,10 @@ use notifications::{Notifications, NotificationsOut};
+ 
+ pub(crate) use notifications::ProtocolHandle;
+ 
+-pub use notifications::{notification_service, NotificationsSink, ProtocolHandlePair, Ready};
++pub use notifications::{
++	notification_service, notification_service_with_limits, NotificationBufferLimits,
++	NotificationsSink, ProtocolHandlePair, Ready,
++};
+ 
+ mod notifications;
+ 
+diff --git a/substrate/client/network/src/protocol/notifications.rs b/substrate/client/network/src/protocol/notifications.rs
+index 2691496234a..190eda28f51 100644
+--- a/substrate/client/network/src/protocol/notifications.rs
++++ b/substrate/client/network/src/protocol/notifications.rs
+@@ -22,7 +22,10 @@
+ pub use self::{
+ 	behaviour::{Notifications, NotificationsOut, ProtocolConfig},
+ 	handler::{NotificationsSink, Ready},
+-	service::{notification_service, ProtocolHandlePair},
++	service::{
++		notification_service, notification_service_with_limits, NotificationBufferLimits,
++		ProtocolHandlePair,
++	},
+ };
+ 
+ pub(crate) use self::service::ProtocolHandle;
+diff --git a/substrate/client/network/src/protocol/notifications/service/metrics.rs b/substrate/client/network/src/protocol/notifications/service/metrics.rs
+index f24f73fc556..f09c46f0446 100644
+--- a/substrate/client/network/src/protocol/notifications/service/metrics.rs
++++ b/substrate/client/network/src/protocol/notifications/service/metrics.rs
+@@ -53,3 +53,14 @@ pub fn register_notification_received(
+ 		metrics.register_notification_received(protocol, size);
+ 	}
+ }
++
++/// Register `count` received notifications discarded because subscriber buffers are full.
++pub fn register_notifications_dropped(
++	metrics: &Option<NotificationMetrics>,
++	protocol: &ProtocolName,
++	count: u64,
++) {
++	if let Some(metrics) = metrics {
++		metrics.register_notifications_dropped(protocol, count);
++	}
++}
+diff --git a/substrate/client/network/src/protocol/notifications/service/mod.rs b/substrate/client/network/src/protocol/notifications/service/mod.rs
+index f585f77e690..8113159164c 100644
+--- a/substrate/client/network/src/protocol/notifications/service/mod.rs
++++ b/substrate/client/network/src/protocol/notifications/service/mod.rs
+@@ -17,6 +17,40 @@
+ // along with this program. If not, see <https://www.gnu.org/licenses/>.
+ 
+ //! Notification service implementation.
++//!
++//! # Buffering of inbound events
++//!
++//! Every [`NotificationService`] handle, the one returned by [`notification_service()`] and each
++//! one obtained with [`NotificationService::clone`], is a *subscriber*. Each subscriber has its
++//! own buffer of the events reported by the network that it hasn't read yet with
++//! [`NotificationService::next_event`]. Subscribers don't affect each other: one that is slow, or
++//! never reads, doesn't delay or drop the events of the others, and dropping one only stops the
++//! delivery to it.
++//!
++//! The memory a subscriber's buffer uses is bounded:
++//!
++//! - Received notifications are buffered within the [`NotificationBufferLimits`] of the protocol,
++//!   for the subscriber as a whole and for each peer. A notification that would make the buffered
++//!   notifications exceed a limit is discarded for that subscriber when it's reported, and counted
++//!   by the `substrate_sub_libp2p_notifications_dropped_total` metric. The notifications already
++//!   buffered are kept, and notifications reported once the subscriber has read some are buffered
++//!   again.
++//! - Lifecycle events (inbound substream validations, substream opens and closes) are never
++//!   discarded because of these limits and don't count towards them.
++//! - However often a peer reconnects while the subscriber doesn't read, at most two opens and
++//!   closes of that peer are buffered. A connection the subscriber hasn't observed (it hasn't read
++//!   its open) and which has been closed since is collapsed, with its notifications, as soon as
++//!   keeping it would exceed that bound. These notifications aren't counted as dropped.
++//!
++//! A subscriber observes the opens and closes of a peer alternately, starting with an open, and
++//! reads a notification only between the open and the close of the connection it was received
++//! over, in the order it was received. Once the subscriber has read all its buffered events, its
++//! view of every peer (connected or not, handshake and sink used for sending) matches the latest
++//! state reported by the network. A replaced sink is used by the subscriber as soon as it's
++//! reported, for both [`NotificationService`] and the [`MessageSink`]s it handed out.
++//!
++//! A clone starts with the view of the handle it's cloned from, and with the events that bring
++//! this view to the latest reported state buffered.
+ 
+ use crate::{
+ 	error,
+@@ -36,12 +70,16 @@ use futures::{
+ };
+ use libp2p::PeerId;
+ use parking_lot::Mutex;
++use smallvec::SmallVec;
+ use tokio::sync::{mpsc, oneshot};
+ use tokio_stream::wrappers::ReceiverStream;
+ 
+-use sc_utils::mpsc::{tracing_unbounded, TracingUnboundedReceiver, TracingUnboundedSender};
+-
+-use std::{collections::HashMap, fmt::Debug, sync::Arc};
++use std::{
++	collections::{HashMap, VecDeque},
++	fmt::Debug,
++	sync::Arc,
++	task::{Context, Poll, Waker},
++};
+ 
+ pub(crate) mod metrics;
+ 
+@@ -54,8 +92,51 @@ const LOG_TARGET: &str = "sub-libp2p::notification::service";
+ /// Default command queue size.
+ const COMMAND_QUEUE_SIZE: usize = 64;
+ 
+-/// Type representing subscribers of a notification protocol.
+-type Subscribers = Arc<Mutex<Vec<TracingUnboundedSender<InnerNotificationEvent>>>>;
++/// Maximum number of opens and closes of a peer buffered for a subscriber, in total.
++const MAX_BUFFERED_LIFECYCLE_EVENTS_PER_PEER: usize = 2;
++
++/// Number of discarded entries a subscriber's buffer holds, whatever its length, before it's
++/// compacted.
++const MIN_TOMBSTONES_BEFORE_COMPACTION: usize = 64;
++
++/// Limits on the received notifications buffered for each subscriber of a notification protocol.
++///
++/// A notification is buffered for a subscriber from the moment the network reports it until the
++/// subscriber reads it with [`NotificationService::next_event`]. A notification that would make
++/// the notifications buffered for a subscriber exceed any of these limits is discarded for that
++/// subscriber when it's reported. The notifications already buffered are kept.
++///
++/// Every subscriber, the [`NotificationService`] returned by [`notification_service_with_limits()`]
++/// and each of its clones, is limited independently. Lifecycle events, such as substream opens and
++/// closes and inbound substream validations, are never discarded because of these limits and don't
++/// count towards them.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct NotificationBufferLimits {
++	/// Maximum number of notifications buffered for a subscriber.
++	pub max_notifications: usize,
++
++	/// Maximum total size, in bytes, of the notifications buffered for a subscriber.
++	pub max_bytes: usize,
++
++	/// Maximum number of notifications of a single peer buffered for a subscriber.
++	pub max_notifications_per_peer: usize,
++
++	/// Maximum total size, in bytes, of the notifications of a single peer buffered for a
++	/// subscriber.
++	pub max_bytes_per_peer: usize,
++}
++
++impl Default for NotificationBufferLimits {
++	fn default() -> Self {
++		Self {
++			max_notifications: 65_536,
++			max_bytes: 64 * 1024 * 1024,
++			max_notifications_per_peer: 8_192,
++			// The largest notifications, those of the transactions protocol, can be 16 MiB.
++			max_bytes_per_peer: 16 * 1024 * 1024,
++		}
++	}
++}
+ 
+ /// Type representing a distributable message sink.
+ /// Detached message sink must carry the protocol name for registering metrics.
+@@ -95,10 +176,60 @@ impl MessageSink for NotificationSink {
+ 	}
+ }
+ 
+-/// Inner notification event to deal with `NotificationsSinks` without exposing that
+-/// implementation detail to [`NotificationService`] consumers.
++/// Notification commands.
++///
++/// Sent by the installed protocols to `Notifications` to open/close/modify substreams.
+ #[derive(Debug)]
+-enum InnerNotificationEvent {
++pub enum NotificationCommand {
++	/// Instruct `Notifications` to open a substream to peer.
++	#[allow(unused)]
++	OpenSubstream(PeerId),
++
++	/// Instruct `Notifications` to close the substream to peer.
++	#[allow(unused)]
++	CloseSubstream(PeerId),
++
++	/// Set handshake for the notifications protocol.
++	SetHandshake(Vec<u8>),
++}
++
++/// Identifier of a connection of a peer, from a reported substream open of the peer to the next
++/// reported close of that peer. Unique within a protocol.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct ConnectionId(u64);
++
++/// Information reported when a substream is opened.
++#[derive(Debug, Clone)]
++struct OpenInfo {
++	/// Direction of the substream.
++	direction: Direction,
++
++	/// Received handshake.
++	handshake: Vec<u8>,
++
++	/// Negotiated fallback.
++	negotiated_fallback: Option<ProtocolName>,
++
++	/// Sink for sending notifications to the peer, updated when the network reports that it has
++	/// been replaced.
++	sink: NotificationsSink,
++}
++
++/// Context assigned to each peer a [`NotificationHandle`] observes a connection of.
++///
++/// The sink is distributable: the protocol may acquire it with
++/// [`NotificationService::message_sink`] if it wishes to send notifications through it directly,
++/// for example from another task. It's wrapped in an `Arc<Mutex<>>` so that the underlying
++/// `NotificationsSink` can be swapped when the network reports that it has been replaced.
++#[derive(Debug, Clone)]
++struct PeerContext {
++	/// Sink for sending notifications.
++	sink: NotificationSink,
++}
++
++/// Event buffered for a subscriber.
++#[derive(Debug)]
++enum BufferedEvent {
+ 	/// Validate inbound substream.
+ 	ValidateInboundSubstream {
+ 		/// Peer ID.
+@@ -107,15 +238,144 @@ enum InnerNotificationEvent {
+ 		/// Received handshake.
+ 		handshake: Vec<u8>,
+ 
+-		/// `oneshot::Sender` for sending validation result back to `Notifications`
++		/// `oneshot::Sender` for sending validation result back to `Notifications`.
+ 		result_tx: oneshot::Sender<ValidationResult>,
+ 	},
+ 
+-	/// Notification substream open to `peer`.
++	/// Substream opened. The information about the substream is kept in the
++	/// [`PendingConnection`] until the event is read.
+ 	NotificationStreamOpened {
+ 		/// Peer ID.
+ 		peer: PeerId,
+ 
++		/// Connection that has been opened.
++		connection: ConnectionId,
++	},
++
++	/// Substream closed.
++	NotificationStreamClosed {
++		/// Peer ID.
++		peer: PeerId,
++
++		/// Connection that has been closed.
++		connection: ConnectionId,
++	},
++
++	/// Notification received.
++	NotificationReceived {
++		/// Peer ID.
++		peer: PeerId,
++
++		/// Received notification.
++		notification: Vec<u8>,
++	},
++}
++
++/// Entry of a subscriber's buffer.
++#[derive(Debug)]
++struct Slot {
++	/// Sequence number of the entry, strictly increasing along the buffer.
++	seq: u64,
++
++	/// Buffered event, `None` if it has been discarded.
++	event: Option<BufferedEvent>,
++}
++
++/// Connection of a peer whose open is buffered for a subscriber.
++#[derive(Debug)]
++struct PendingConnection {
++	/// Identifier of the connection.
++	id: ConnectionId,
++
++	/// Information about the opened substream.
++	info: OpenInfo,
++
++	/// Sequence numbers of the buffered events of the connection, in order: its open, its
++	/// notifications and, if the connection has been closed, its close.
++	slots: Vec<u64>,
++
++	/// Whether the close of the connection is buffered.
++	closed: bool,
++}
++
++/// Connection of a peer a subscriber observes: it has read its open but not its close.
++#[derive(Debug)]
++struct ObservedConnection {
++	/// Identifier of the connection.
++	id: ConnectionId,
++
++	/// Sink the subscriber uses to send notifications over the connection.
++	sink: NotificationSink,
++
++	/// Whether the close of the connection is buffered.
++	closed: bool,
++}
++
++/// State of a peer for a subscriber.
++#[derive(Debug, Default)]
++struct PeerBuffer {
++	/// Connection the subscriber observes.
++	observed: Option<ObservedConnection>,
++
++	/// Connections whose open is buffered, oldest first. All of them but the last are closed.
++	pending: VecDeque<PendingConnection>,
++
++	/// Number of buffered notifications of the peer.
++	num_notifications: usize,
++
++	/// Total size of the buffered notifications of the peer.
++	num_bytes: usize,
++}
++
++impl PeerBuffer {
++	/// Connection that is open once the subscriber has read all the buffered events of the peer,
++	/// which is the latest reported connection of the peer if it's open.
++	fn latest(&self) -> Option<ConnectionId> {
++		match self.pending.back() {
++			Some(connection) => (!connection.closed).then_some(connection.id),
++			None => self.observed.as_ref().filter(|observed| !observed.closed).map(|o| o.id),
++		}
++	}
++
++	/// Number of buffered opens and closes of the peer.
++	fn num_lifecycle_events(&self) -> usize {
++		usize::from(self.observed.as_ref().is_some_and(|observed| observed.closed)) +
++			self.pending
++				.iter()
++				.map(|connection| 1 + usize::from(connection.closed))
++				.sum::<usize>()
++	}
++
++	/// Whether the subscriber neither observes a connection of the peer nor has any of its events
++	/// buffered.
++	fn is_empty(&self) -> bool {
++		self.observed.is_none() && self.pending.is_empty()
++	}
++}
++
++/// Outcome of reporting a received notification to a subscriber.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Buffering {
++	/// The notification has been buffered.
++	Buffered,
++
++	/// The notification has been discarded because buffering it would exceed the limits.
++	Dropped,
++
++	/// The subscriber no longer receives events.
++	Closed,
++}
++
++/// Event read by a subscriber.
++enum ReadEvent {
++	/// Event returned as is.
++	Event(NotificationEvent),
++
++	/// Substream opened, the subscriber now observes the connection.
++	Opened {
++		/// Peer ID.
++		peer: PeerId,
++
+ 		/// Direction of the substream.
+ 		direction: Direction,
+ 
+@@ -125,69 +385,467 @@ enum InnerNotificationEvent {
+ 		/// Negotiated fallback.
+ 		negotiated_fallback: Option<ProtocolName>,
+ 
+-		/// Notification sink.
+-		sink: NotificationsSink,
++		/// Sink for sending notifications over the connection.
++		sink: NotificationSink,
+ 	},
+ 
+-	/// Substream was closed.
+-	NotificationStreamClosed {
++	/// Substream closed, the subscriber no longer observes the connection.
++	Closed {
+ 		/// Peer ID.
+ 		peer: PeerId,
+ 	},
++}
+ 
+-	/// Notification was received from the substream.
+-	NotificationReceived {
+-		/// Peer ID.
++/// Buffer of one subscriber of a notification protocol, shared between its
++/// [`NotificationHandle`] and the [`ProtocolHandle`]s of the protocol.
++#[derive(Debug)]
++struct Subscriber {
++	/// Protocol name.
++	protocol: ProtocolName,
++
++	/// Limits on the buffered notifications.
++	limits: NotificationBufferLimits,
++
++	/// Buffered events, oldest first.
++	slots: VecDeque<Slot>,
++
++	/// Sequence number of the next buffered event.
++	next_seq: u64,
++
++	/// Number of discarded entries in `slots`.
++	num_tombstones: usize,
++
++	/// Number of buffered notifications.
++	num_notifications: usize,
++
++	/// Total size of the buffered notifications.
++	num_bytes: usize,
++
++	/// Peers the subscriber observes a connection of, or has events buffered for.
++	peers: HashMap<PeerId, PeerBuffer>,
++
++	/// Waker of the task waiting for an event.
++	waker: Option<Waker>,
++
++	/// Whether the [`NotificationHandle`] has been dropped.
++	closed: bool,
++}
++
++impl Subscriber {
++	/// Create new [`Subscriber`] that doesn't know any peer.
++	fn new(protocol: ProtocolName, limits: NotificationBufferLimits) -> Self {
++		Self {
++			protocol,
++			limits,
++			slots: VecDeque::new(),
++			next_seq: 0,
++			num_tombstones: 0,
++			num_notifications: 0,
++			num_bytes: 0,
++			peers: HashMap::new(),
++			waker: None,
++			closed: false,
++		}
++	}
++
++	/// Create new [`Subscriber`] which observes the connections `view` observes, and which has the
++	/// events that bring this view to the reported state, `connections`, buffered.
++	fn with_view(
++		protocol: ProtocolName,
++		limits: NotificationBufferLimits,
++		view: &Subscriber,
++		connections: &HashMap<PeerId, ReportedConnection>,
++	) -> Self {
++		let mut subscriber = Self::new(protocol, limits);
++
++		for (peer, buffer) in &view.peers {
++			let Some(observed) = &buffer.observed else { continue };
++
++			// The sink is shared with the view, so it's always the latest reported one.
++			subscriber.peers.insert(
++				*peer,
++				PeerBuffer {
++					observed: Some(ObservedConnection {
++						id: observed.id,
++						sink: observed.sink.clone(),
++						closed: false,
++					}),
++					..Default::default()
++				},
++			);
++
++			if connections.get(peer).map_or(true, |reported| reported.id != observed.id) {
++				subscriber.push_closed(*peer, observed.id);
++			}
++		}
++
++		for (peer, reported) in connections {
++			let observed =
++				view.peers.get(peer).and_then(|buffer| buffer.observed.as_ref()).map(|o| o.id);
++			if observed != Some(reported.id) {
++				subscriber.push_opened(*peer, reported.id, reported.info.clone());
++			}
++		}
++
++		subscriber
++	}
++
++	/// Append `event` to the buffer and return its sequence number.
++	fn push(&mut self, event: BufferedEvent) -> u64 {
++		let seq = self.next_seq;
++		self.next_seq += 1;
++		self.slots.push_back(Slot { seq, event: Some(event) });
++		seq
++	}
++
++	/// Buffer a request to validate an inbound substream.
++	///
++	/// Return an error if the subscriber no longer receives events.
++	fn push_validation(
++		&mut self,
+ 		peer: PeerId,
++		handshake: Vec<u8>,
++		result_tx: oneshot::Sender<ValidationResult>,
++	) -> Result<(), ()> {
++		if self.closed {
++			return Err(());
++		}
+ 
+-		/// Received notification.
+-		notification: Vec<u8>,
+-	},
++		self.push(BufferedEvent::ValidateInboundSubstream { peer, handshake, result_tx });
++		Ok(())
++	}
+ 
+-	/// Notification sink has been replaced.
+-	NotificationSinkReplaced {
+-		/// Peer ID.
++	/// Buffer the open of `connection` of `peer`.
++	fn push_opened(&mut self, peer: PeerId, connection: ConnectionId, info: OpenInfo) {
++		if self.closed {
++			return;
++		}
++
++		if self.peers.get(&peer).and_then(PeerBuffer::latest).is_some() {
++			log::error!(
++				target: LOG_TARGET,
++				"{}: substream of {peer} opened while the previous one is open, ignoring",
++				self.protocol,
++			);
++			debug_assert!(false, "the previous connection is always closed first; qed");
++			return;
++		}
++
++		let seq = self.push(BufferedEvent::NotificationStreamOpened { peer, connection });
++		self.peers.entry(peer).or_default().pending.push_back(PendingConnection {
++			id: connection,
++			info,
++			slots: vec![seq],
++			closed: false,
++		});
++		self.collapse(&peer);
++	}
++
++	/// Buffer the close of `connection` of `peer`.
++	fn push_closed(&mut self, peer: PeerId, connection: ConnectionId) {
++		if self.closed {
++			return;
++		}
++
++		if self.peers.get(&peer).and_then(PeerBuffer::latest) != Some(connection) {
++			log::error!(
++				target: LOG_TARGET,
++				"{}: close of unknown substream of {peer}, ignoring",
++				self.protocol,
++			);
++			debug_assert!(false, "subscribers track every open connection; qed");
++			return;
++		}
++
++		let seq = self.push(BufferedEvent::NotificationStreamClosed { peer, connection });
++		let Some(buffer) = self.peers.get_mut(&peer) else { return };
++		match (buffer.pending.back_mut(), buffer.observed.as_mut()) {
++			(Some(pending), _) => {
++				pending.slots.push(seq);
++				pending.closed = true;
++			},
++			(None, Some(observed)) => observed.closed = true,
++			(None, None) => {},
++		}
++		self.collapse(&peer);
++	}
++
++	/// Buffer `notification` received from `peer` over `connection`, unless that would exceed the
++	/// limits.
++	fn push_notification(
++		&mut self,
+ 		peer: PeerId,
++		connection: ConnectionId,
++		notification: Vec<u8>,
++	) -> Buffering {
++		if self.closed {
++			return Buffering::Closed;
++		}
+ 
+-		/// Notification sink.
+-		sink: NotificationsSink,
+-	},
++		let limits = &self.limits;
++		let Some(buffer) =
++			self.peers.get_mut(&peer).filter(|buffer| buffer.latest() == Some(connection))
++		else {
++			log::error!(
++				target: LOG_TARGET,
++				"{}: notification of unknown substream of {peer}, ignoring",
++				self.protocol,
++			);
++			debug_assert!(false, "subscribers track every open connection; qed");
++			return Buffering::Closed;
++		};
++
++		let size = notification.len();
++		if self.num_notifications >= limits.max_notifications ||
++			self.num_bytes.saturating_add(size) > limits.max_bytes ||
++			buffer.num_notifications >= limits.max_notifications_per_peer ||
++			buffer.num_bytes.saturating_add(size) > limits.max_bytes_per_peer
++		{
++			return Buffering::Dropped;
++		}
++
++		buffer.num_notifications += 1;
++		buffer.num_bytes += size;
++		self.num_notifications += 1;
++		self.num_bytes += size;
++
++		let seq = self.push(BufferedEvent::NotificationReceived { peer, notification });
++		// Notifications of an observed connection are never collapsed, so they aren't tracked.
++		if let Some(pending) = self.peers.get_mut(&peer).and_then(|b| b.pending.back_mut()) {
++			pending.slots.push(seq);
++		}
++
++		Buffering::Buffered
++	}
++
++	/// Replace the sink of `connection` of `peer` with `sink`.
++	fn replace_sink(&mut self, peer: PeerId, connection: ConnectionId, sink: NotificationsSink) {
++		if self.closed {
++			return;
++		}
++
++		let Some(buffer) = self.peers.get_mut(&peer) else { return };
++		if let Some(pending) = buffer.pending.iter_mut().find(|c| c.id == connection) {
++			pending.info.sink = sink;
++		} else if let Some(observed) = buffer.observed.as_ref().filter(|o| o.id == connection) {
++			*observed.sink.lock() = (sink, self.protocol.clone());
++		}
++	}
++
++	/// Collapse the connections of `peer` the subscriber hasn't observed and which have been
++	/// closed until the number of buffered opens and closes of `peer` is within bounds.
++	fn collapse(&mut self, peer: &PeerId) {
++		let Some(buffer) = self.peers.get_mut(peer) else { return };
++
++		while buffer.num_lifecycle_events() > MAX_BUFFERED_LIFECYCLE_EVENTS_PER_PEER {
++			// Opens and closes alternate and only the last pending connection can be open, so
++			// with three of them buffered the first pending connection is closed.
++			if !buffer.pending.front().is_some_and(|connection| connection.closed) {
++				log::error!(target: LOG_TARGET, "{}: can't collapse {peer}", self.protocol);
++				debug_assert!(false, "a closed connection is pending if there are too many; qed");
++				break;
++			}
++			let Some(collapsed) = buffer.pending.pop_front() else { break };
++
++			for seq in collapsed.slots {
++				let Ok(index) = self.slots.binary_search_by_key(&seq, |slot| slot.seq) else {
++					continue;
++				};
++				let Some(event) = self.slots[index].event.take() else { continue };
++				self.num_tombstones += 1;
++
++				if let BufferedEvent::NotificationReceived { notification, .. } = event {
++					buffer.num_notifications -= 1;
++					buffer.num_bytes -= notification.len();
++					self.num_notifications -= 1;
++					self.num_bytes -= notification.len();
++				}
++			}
++		}
++
++		if buffer.is_empty() {
++			self.peers.remove(peer);
++		}
++
++		if self.num_tombstones > MIN_TOMBSTONES_BEFORE_COMPACTION &&
++			self.num_tombstones * 2 > self.slots.len()
++		{
++			self.slots.retain(|slot| slot.event.is_some());
++			self.num_tombstones = 0;
++		}
++	}
++
++	/// Take the oldest buffered event.
++	fn pop(&mut self) -> Option<ReadEvent> {
++		while let Some(slot) = self.slots.pop_front() {
++			let Some(event) = slot.event else {
++				self.num_tombstones -= 1;
++				continue;
++			};
++
++			match event {
++				BufferedEvent::ValidateInboundSubstream { peer, handshake, result_tx } => {
++					return Some(ReadEvent::Event(NotificationEvent::ValidateInboundSubstream {
++						peer: peer.into(),
++						handshake,
++						result_tx,
++					}))
++				},
++				BufferedEvent::NotificationStreamOpened { peer, connection } => {
++					let Some(buffer) = self.peers.get_mut(&peer) else { continue };
++					if buffer.observed.is_some() ||
++						!buffer.pending.front().is_some_and(|c| c.id == connection)
++					{
++						log::error!(
++							target: LOG_TARGET,
++							"{}: buffered open of {peer} out of order, ignoring",
++							self.protocol,
++						);
++						debug_assert!(false, "opens and closes are read in order; qed");
++						continue;
++					}
++					let Some(pending) = buffer.pending.pop_front() else { continue };
++
++					let OpenInfo { direction, handshake, negotiated_fallback, sink } = pending.info;
++					let sink = Arc::new(Mutex::new((sink, self.protocol.clone())));
++					buffer.observed = Some(ObservedConnection {
++						id: connection,
++						sink: sink.clone(),
++						closed: pending.closed,
++					});
++
++					return Some(ReadEvent::Opened {
++						peer,
++						direction,
++						handshake,
++						negotiated_fallback,
++						sink,
++					});
++				},
++				BufferedEvent::NotificationStreamClosed { peer, connection } => {
++					if let Some(buffer) = self.peers.get_mut(&peer) {
++						if buffer.observed.as_ref().is_some_and(|o| o.id == connection) {
++							buffer.observed = None;
++						}
++						if buffer.is_empty() {
++							self.peers.remove(&peer);
++						}
++					}
++
++					return Some(ReadEvent::Closed { peer });
++				},
++				BufferedEvent::NotificationReceived { peer, notification } => {
++					if let Some(buffer) = self.peers.get_mut(&peer) {
++						buffer.num_notifications -= 1;
++						buffer.num_bytes -= notification.len();
++					}
++					self.num_notifications -= 1;
++					self.num_bytes -= notification.len();
++
++					return Some(ReadEvent::Event(NotificationEvent::NotificationReceived {
++						peer: peer.into(),
++						notification,
++					}));
++				},
++			}
++		}
++
++		None
++	}
++
++	/// Take the waker of the subscriber's task if it has an event to read.
++	fn take_waker_if_ready(&mut self) -> Option<Waker> {
++		if self.slots.len() == self.num_tombstones {
++			return None;
++		}
++
++		self.waker.take()
++	}
++
++	/// Stop delivering events to the subscriber and drop the buffered ones.
++	fn close(&mut self) {
++		self.closed = true;
++		self.slots = VecDeque::new();
++		self.peers = HashMap::new();
++		self.waker = None;
++		self.num_tombstones = 0;
++		self.num_notifications = 0;
++		self.num_bytes = 0;
++	}
+ }
+ 
+-/// Notification commands.
+-///
+-/// Sent by the installed protocols to `Notifications` to open/close/modify substreams.
++/// Latest reported connection of a peer.
+ #[derive(Debug)]
+-pub enum NotificationCommand {
+-	/// Instruct `Notifications` to open a substream to peer.
+-	#[allow(unused)]
+-	OpenSubstream(PeerId),
++struct ReportedConnection {
++	/// Identifier of the connection.
++	id: ConnectionId,
+ 
+-	/// Instruct `Notifications` to close the substream to peer.
+-	#[allow(unused)]
+-	CloseSubstream(PeerId),
++	/// Information about the opened substream, with the latest reported sink.
++	info: OpenInfo,
++}
+ 
+-	/// Set handshake for the notifications protocol.
+-	SetHandshake(Vec<u8>),
++/// State of a notification protocol shared by its [`ProtocolHandle`]s and
++/// [`NotificationHandle`]s.
++#[derive(Debug)]
++struct ProtocolState {
++	/// Limits on the notifications buffered for each subscriber.
++	limits: NotificationBufferLimits,
++
++	/// Latest reported connection of each connected peer.
++	connections: HashMap<PeerId, ReportedConnection>,
++
++	/// Identifier of the next reported connection.
++	next_connection_id: u64,
++
++	/// Subscribers of the protocol.
++	subscribers: Vec<Arc<Mutex<Subscriber>>>,
+ }
+ 
+-/// Context assigned to each peer.
+-///
+-/// Contains `NotificationsSink` used by [`NotificationService`] to send notifications
+-/// and an additional, distributable `NotificationsSink` which the protocol may acquire
+-/// if it wishes to send notifications through `NotificationsSink` directly.
+-///
+-/// The distributable `NotificationsSink` is wrapped in an `Arc<Mutex<>>` to allow
+-/// `NotificationsService` to swap the underlying sink in case it's replaced.
+-#[derive(Debug, Clone)]
+-struct PeerContext {
+-	/// Sink for sending notifications.
+-	sink: NotificationsSink,
++impl ProtocolState {
++	/// Allocate an identifier for a new connection.
++	fn new_connection_id(&mut self) -> ConnectionId {
++		let id = ConnectionId(self.next_connection_id);
++		self.next_connection_id += 1;
++		id
++	}
++
++	/// Forget the subscribers whose [`NotificationHandle`] has been dropped.
++	fn retain_subscribers(&mut self) {
++		self.subscribers.retain(|subscriber| !subscriber.lock().closed);
++	}
++
++	/// Call `f` for each subscriber and return the wakers of those that have something to read.
++	/// Forget the subscribers whose [`NotificationHandle`] has been dropped.
++	///
++	/// The wakers are meant to be woken once the state is unlocked.
++	#[must_use]
++	fn for_each_subscriber(&mut self, mut f: impl FnMut(&mut Subscriber)) -> Wakers {
++		let mut wakers = Wakers::new();
++		self.subscribers.retain(|subscriber| {
++			let mut subscriber = subscriber.lock();
++			if subscriber.closed {
++				return false;
++			}
++
++			f(&mut subscriber);
++			wakers.extend(subscriber.take_waker_if_ready());
++			true
++		});
++		wakers
++	}
++}
++
++/// Wakers of the subscribers that have something to read.
++type Wakers = SmallVec<[Waker; 2]>;
+ 
+-	/// Distributable notification sink.
+-	shared_sink: NotificationSink,
++/// Wake `wakers`, once the state is unlocked.
++fn wake(wakers: Wakers) {
++	wakers.into_iter().for_each(Waker::wake);
+ }
+ 
++/// Shared state of a notification protocol.
++type SharedState = Arc<Mutex<ProtocolState>>;
++
+ /// Handle that is passed on to the notifications protocol.
+ #[derive(Debug)]
+ pub struct NotificationHandle {
+@@ -197,13 +855,13 @@ pub struct NotificationHandle {
+ 	/// TX channel for sending commands to `Notifications`.
+ 	tx: mpsc::Sender<NotificationCommand>,
+ 
+-	/// RX channel for receiving events from `Notifications`.
+-	rx: TracingUnboundedReceiver<InnerNotificationEvent>,
++	/// State of the protocol.
++	state: SharedState,
+ 
+-	/// All subscribers of `NotificationEvent`s.
+-	subscribers: Subscribers,
++	/// Buffer of the events reported to this handle.
++	subscriber: Arc<Mutex<Subscriber>>,
+ 
+-	/// Connected peers.
++	/// Peers this handle observes a connection of.
+ 	peers: HashMap<PeerId, PeerContext>,
+ }
+ 
+@@ -212,10 +870,51 @@ impl NotificationHandle {
+ 	fn new(
+ 		protocol: ProtocolName,
+ 		tx: mpsc::Sender<NotificationCommand>,
+-		rx: TracingUnboundedReceiver<InnerNotificationEvent>,
+-		subscribers: Arc<Mutex<Vec<TracingUnboundedSender<InnerNotificationEvent>>>>,
++		state: SharedState,
++		subscriber: Arc<Mutex<Subscriber>>,
+ 	) -> Self {
+-		Self { protocol, tx, rx, subscribers, peers: HashMap::new() }
++		Self { protocol, tx, state, subscriber, peers: HashMap::new() }
++	}
++
++	/// Poll for the next event.
++	fn poll_next_event(&mut self, cx: &mut Context<'_>) -> Poll<NotificationEvent> {
++		let mut subscriber = self.subscriber.lock();
++
++		let Some(event) = subscriber.pop() else {
++			if !subscriber.waker.as_ref().is_some_and(|waker| waker.will_wake(cx.waker())) {
++				subscriber.waker = Some(cx.waker().clone());
++			}
++			return Poll::Pending;
++		};
++		drop(subscriber);
++
++		Poll::Ready(match event {
++			ReadEvent::Event(event) => event,
++			ReadEvent::Opened { peer, direction, handshake, negotiated_fallback, sink } => {
++				self.peers.insert(peer, PeerContext { sink });
++
++				NotificationEvent::NotificationStreamOpened {
++					peer: peer.into(),
++					direction,
++					handshake,
++					negotiated_fallback,
++				}
++			},
++			ReadEvent::Closed { peer } => {
++				self.peers.remove(&peer);
++				NotificationEvent::NotificationStreamClosed { peer: peer.into() }
++			},
++		})
++	}
++}
++
++impl Drop for NotificationHandle {
++	fn drop(&mut self) {
++		self.subscriber.lock().close();
++		self.state
++			.lock()
++			.subscribers
++			.retain(|subscriber| !Arc::ptr_eq(subscriber, &self.subscriber));
+ 	}
+ }
+ 
+@@ -233,14 +932,15 @@ impl NotificationService for NotificationHandle {
+ 
+ 	/// Send synchronous `notification` to `peer`.
+ 	fn send_sync_notification(&mut self, peer: &sc_network_types::PeerId, notification: Vec<u8>) {
+-		if let Some(info) = self.peers.get(&((*peer).into())) {
++		if let Some(context) = self.peers.get(&((*peer).into())) {
++			let sink = context.sink.lock();
+ 			metrics::register_notification_sent(
+-				info.sink.metrics(),
++				sink.0.metrics(),
+ 				&self.protocol,
+ 				notification.len(),
+ 			);
+ 
+-			let _ = info.sink.send_sync_notification(notification);
++			let _ = sink.0.send_sync_notification(notification);
+ 		}
+ 	}
+ 
+@@ -251,24 +951,22 @@ impl NotificationService for NotificationHandle {
+ 		notification: Vec<u8>,
+ 	) -> Result<(), error::Error> {
+ 		let notification_len = notification.len();
+-		let sink = &self
++		// The sink is cloned because the lock can't be held across `.await`.
++		let sink = self
+ 			.peers
+ 			.get(&peer.into())
+ 			.ok_or_else(|| error::Error::PeerDoesntExist((*peer).into()))?
+-			.sink;
++			.sink
++			.lock()
++			.0
++			.clone();
+ 
+-		sink.reserve_notification()
+-			.await
+-			.map_err(|_| error::Error::ConnectionClosed)?
+-			.send(notification)
+-			.map_err(|_| error::Error::ChannelClosed)
+-			.inspect(|_| {
+-				metrics::register_notification_sent(
+-					sink.metrics(),
+-					&self.protocol,
+-					notification_len,
+-				);
+-			})
++		let permit =
++			sink.reserve_notification().await.map_err(|_| error::Error::ConnectionClosed)?;
++
++		permit.send(notification).map_err(|_| error::Error::ChannelClosed).inspect(|_| {
++			metrics::register_notification_sent(sink.metrics(), &self.protocol, notification_len);
++		})
+ 	}
+ 
+ 	/// Set handshake for the notification protocol replacing the old handshake.
+@@ -288,76 +986,31 @@ impl NotificationService for NotificationHandle {
+ 	}
+ 
+ 	/// Get next event from the `Notifications` event stream.
++	///
++	/// The returned future can be dropped at any time without losing events.
+ 	async fn next_event(&mut self) -> Option<NotificationEvent> {
+-		loop {
+-			match self.rx.next().await? {
+-				InnerNotificationEvent::ValidateInboundSubstream { peer, handshake, result_tx } => {
+-					return Some(NotificationEvent::ValidateInboundSubstream {
+-						peer: peer.into(),
+-						handshake,
+-						result_tx,
+-					})
+-				},
+-				InnerNotificationEvent::NotificationStreamOpened {
+-					peer,
+-					handshake,
+-					negotiated_fallback,
+-					direction,
+-					sink,
+-				} => {
+-					self.peers.insert(
+-						peer,
+-						PeerContext {
+-							sink: sink.clone(),
+-							shared_sink: Arc::new(Mutex::new((sink, self.protocol.clone()))),
+-						},
+-					);
+-					return Some(NotificationEvent::NotificationStreamOpened {
+-						peer: peer.into(),
+-						handshake,
+-						direction,
+-						negotiated_fallback,
+-					});
+-				},
+-				InnerNotificationEvent::NotificationStreamClosed { peer } => {
+-					self.peers.remove(&peer);
+-					return Some(NotificationEvent::NotificationStreamClosed { peer: peer.into() });
+-				},
+-				InnerNotificationEvent::NotificationReceived { peer, notification } => {
+-					return Some(NotificationEvent::NotificationReceived {
+-						peer: peer.into(),
+-						notification,
+-					})
+-				},
+-				InnerNotificationEvent::NotificationSinkReplaced { peer, sink } => {
+-					match self.peers.get_mut(&peer) {
+-						None => log::error!(
+-							"{}: notification sink replaced for {peer} but peer does not exist",
+-							self.protocol
+-						),
+-						Some(context) => {
+-							context.sink = sink.clone();
+-							*context.shared_sink.lock() = (sink.clone(), self.protocol.clone());
+-						},
+-					}
+-				},
+-			}
+-		}
++		Some(futures::future::poll_fn(|cx| self.poll_next_event(cx)).await)
+ 	}
+ 
+ 	// Clone [`NotificationService`]
+ 	fn clone(&mut self) -> Result<Box<dyn NotificationService>, ()> {
+-		let mut subscribers = self.subscribers.lock();
+-
+-		let (event_tx, event_rx) = tracing_unbounded(self.rx.name(), 100_000);
+-		subscribers.push(event_tx);
++		let mut state = self.state.lock();
++		let subscriber = Subscriber::with_view(
++			self.protocol.clone(),
++			state.limits.clone(),
++			&self.subscriber.lock(),
++			&state.connections,
++		);
++		let subscriber = Arc::new(Mutex::new(subscriber));
++		state.subscribers.push(subscriber.clone());
++		drop(state);
+ 
+ 		Ok(Box::new(NotificationHandle {
+ 			protocol: self.protocol.clone(),
+ 			tx: self.tx.clone(),
+-			rx: event_rx,
++			state: self.state.clone(),
++			subscriber,
+ 			peers: self.peers.clone(),
+-			subscribers: self.subscribers.clone(),
+ 		}))
+ 	}
+ 
+@@ -369,7 +1022,7 @@ impl NotificationService for NotificationHandle {
+ 	/// Get message sink of the peer.
+ 	fn message_sink(&self, peer: &sc_network_types::PeerId) -> Option<Box<dyn MessageSink>> {
+ 		match self.peers.get(&peer.into()) {
+-			Some(context) => Some(Box::new(context.shared_sink.clone())),
++			Some(context) => Some(Box::new(context.sink.clone())),
+ 			None => None,
+ 		}
+ 	}
+@@ -381,8 +1034,8 @@ pub struct ProtocolHandlePair {
+ 	/// Protocol name.
+ 	protocol: ProtocolName,
+ 
+-	/// Subscribers of the notification protocol events.
+-	subscribers: Subscribers,
++	/// State of the protocol, shared with its subscribers.
++	state: SharedState,
+ 
+ 	// Receiver for notification commands received from the protocol implementation.
+ 	rx: mpsc::Receiver<NotificationCommand>,
+@@ -392,10 +1045,10 @@ impl ProtocolHandlePair {
+ 	/// Create new [`ProtocolHandlePair`].
+ 	fn new(
+ 		protocol: ProtocolName,
+-		subscribers: Subscribers,
++		state: SharedState,
+ 		rx: mpsc::Receiver<NotificationCommand>,
+ 	) -> Self {
+-		Self { protocol, subscribers, rx }
++		Self { protocol, state, rx }
+ 	}
+ 
+ 	/// Consume `self` and split [`ProtocolHandlePair`] into a handle which allows it to send events
+@@ -403,10 +1056,7 @@ impl ProtocolHandlePair {
+ 	pub(crate) fn split(
+ 		self,
+ 	) -> (ProtocolHandle, Box<dyn Stream<Item = NotificationCommand> + Send + Unpin>) {
+-		(
+-			ProtocolHandle::new(self.protocol, self.subscribers),
+-			Box::new(ReceiverStream::new(self.rx)),
+-		)
++		(ProtocolHandle::new(self.protocol, self.state), Box::new(ReceiverStream::new(self.rx)))
+ 	}
+ }
+ 
+@@ -417,11 +1067,8 @@ pub(crate) struct ProtocolHandle {
+ 	/// Protocol name.
+ 	protocol: ProtocolName,
+ 
+-	/// Subscribers of the notification protocol.
+-	subscribers: Subscribers,
+-
+-	/// Number of connected peers.
+-	num_peers: usize,
++	/// State of the protocol, shared with its subscribers and the clones of this handle.
++	state: SharedState,
+ 
+ 	/// Delegate validation to `Peerset`.
+ 	delegate_to_peerset: bool,
+@@ -437,8 +1084,8 @@ pub(crate) enum ValidationCallResult {
+ 
+ impl ProtocolHandle {
+ 	/// Create new [`ProtocolHandle`].
+-	fn new(protocol: ProtocolName, subscribers: Subscribers) -> Self {
+-		Self { protocol, subscribers, num_peers: 0usize, metrics: None, delegate_to_peerset: false }
++	fn new(protocol: ProtocolName, state: SharedState) -> Self {
++		Self { protocol, state, metrics: None, delegate_to_peerset: false }
+ 	}
+ 
+ 	/// Set metrics.
+@@ -459,14 +1106,12 @@ impl ProtocolHandle {
+ 	/// protocol.
+ 	///
+ 	/// Return `oneshot::Receiver` which allows `Notifications` to poll for the validation result
+-	/// from protocol.
++	/// from protocol, or an error if the protocol has no subscriber left.
+ 	pub fn report_incoming_substream(
+ 		&self,
+ 		peer: PeerId,
+ 		handshake: Vec<u8>,
+ 	) -> Result<ValidationCallResult, ()> {
+-		let subscribers = self.subscribers.lock();
+-
+ 		log::trace!(
+ 			target: LOG_TARGET,
+ 			"{}: report incoming substream for {peer}, handshake {handshake:?}",
+@@ -477,53 +1122,57 @@ impl ProtocolHandle {
+ 			return Ok(ValidationCallResult::Delegated);
+ 		}
+ 
+-		// if there is only one subscriber, `Notifications` can wait directly on the
+-		// `oneshot::channel()`'s RX half without indirection
+-		if subscribers.len() == 1 {
+-			let (result_tx, rx) = oneshot::channel();
+-			return subscribers[0]
+-				.unbounded_send(InnerNotificationEvent::ValidateInboundSubstream {
+-					peer,
+-					handshake,
+-					result_tx,
+-				})
+-				.map(|_| ValidationCallResult::WaitForValidation(rx))
+-				.map_err(|_| ());
+-		}
++		let mut state = self.state.lock();
++		state.retain_subscribers();
+ 
+-		// if there are multiple subscribers, create a task which waits for all of the
+-		// validations to finish and returns the combined result to `Notifications`
+-		let mut results: FuturesUnordered<_> = subscribers
+-			.iter()
+-			.filter_map(|subscriber| {
++		match state.subscribers.len() {
++			0 => Err(()),
++			// if there is only one subscriber, `Notifications` can wait directly on the
++			// `oneshot::channel()`'s RX half without indirection
++			1 => {
+ 				let (result_tx, rx) = oneshot::channel();
++				let mut request = Some((handshake, result_tx));
++				let mut result = Err(());
++				let wakers = state.for_each_subscriber(|subscriber| {
++					if let Some((handshake, result_tx)) = request.take() {
++						result = subscriber.push_validation(peer, handshake, result_tx);
++					}
++				});
++				drop(state);
++				wake(wakers);
++
++				result.map(|()| ValidationCallResult::WaitForValidation(rx))
++			},
++			// if there are multiple subscribers, create a task which waits for all of the
++			// validations to finish and returns the combined result to `Notifications`
++			_ => {
++				let mut results = FuturesUnordered::new();
++				let wakers = state.for_each_subscriber(|subscriber| {
++					let (result_tx, rx) = oneshot::channel();
++					if subscriber.push_validation(peer, handshake.clone(), result_tx).is_ok() {
++						results.push(rx);
++					}
++				});
++				drop(state);
++				wake(wakers);
++
++				let (tx, rx) = oneshot::channel();
++				tokio::spawn(async move {
++					while let Some(event) = results.next().await {
++						match event {
++							Err(_) | Ok(ValidationResult::Reject) => {
++								return tx.send(ValidationResult::Reject)
++							},
++							Ok(ValidationResult::Accept) => {},
++						}
++					}
+ 
+-				subscriber
+-					.unbounded_send(InnerNotificationEvent::ValidateInboundSubstream {
+-						peer,
+-						handshake: handshake.clone(),
+-						result_tx,
+-					})
+-					.is_ok()
+-					.then_some(rx)
+-			})
+-			.collect();
+-
+-		let (tx, rx) = oneshot::channel();
+-		tokio::spawn(async move {
+-			while let Some(event) = results.next().await {
+-				match event {
+-					Err(_) | Ok(ValidationResult::Reject) => {
+-						return tx.send(ValidationResult::Reject)
+-					},
+-					Ok(ValidationResult::Accept) => {},
+-				}
+-			}
+-
+-			return tx.send(ValidationResult::Accept);
+-		});
++					return tx.send(ValidationResult::Accept);
++				});
+ 
+-		Ok(ValidationCallResult::WaitForValidation(rx))
++				Ok(ValidationCallResult::WaitForValidation(rx))
++			},
++		}
+ 	}
+ 
+ 	/// Report to the protocol that a substream has been opened and that it can now use the handle
+@@ -537,22 +1186,29 @@ impl ProtocolHandle {
+ 		sink: NotificationsSink,
+ 	) -> Result<(), ()> {
+ 		metrics::register_substream_opened(&self.metrics, &self.protocol);
+-
+-		let mut subscribers = self.subscribers.lock();
+ 		log::trace!(target: LOG_TARGET, "{}: substream opened for {peer:?}", self.protocol);
+ 
+-		subscribers.retain(|subscriber| {
+-			subscriber
+-				.unbounded_send(InnerNotificationEvent::NotificationStreamOpened {
+-					peer,
+-					direction,
+-					handshake: handshake.clone(),
+-					negotiated_fallback: negotiated_fallback.clone(),
+-					sink: sink.clone(),
+-				})
+-				.is_ok()
++		let mut state = self.state.lock();
++		let id = state.new_connection_id();
++		let info = OpenInfo { direction, handshake, negotiated_fallback, sink };
++
++		let previous =
++			state.connections.insert(peer, ReportedConnection { id, info: info.clone() });
++		if previous.is_some() {
++			log::debug!(
++				target: LOG_TARGET,
++				"{}: substream opened for {peer:?} while open, closing the previous one",
++				self.protocol,
++			);
++		}
++		let wakers = state.for_each_subscriber(|subscriber| {
++			if let Some(previous) = &previous {
++				subscriber.push_closed(peer, previous.id);
++			}
++			subscriber.push_opened(peer, id, info.clone());
+ 		});
+-		self.num_peers += 1;
++		drop(state);
++		wake(wakers);
+ 
+ 		Ok(())
+ 	}
+@@ -560,16 +1216,21 @@ impl ProtocolHandle {
+ 	/// Substream was closed.
+ 	pub fn report_substream_closed(&mut self, peer: PeerId) -> Result<(), ()> {
+ 		metrics::register_substream_closed(&self.metrics, &self.protocol);
+-
+-		let mut subscribers = self.subscribers.lock();
+ 		log::trace!(target: LOG_TARGET, "{}: substream closed for {peer:?}", self.protocol);
+ 
+-		subscribers.retain(|subscriber| {
+-			subscriber
+-				.unbounded_send(InnerNotificationEvent::NotificationStreamClosed { peer })
+-				.is_ok()
+-		});
+-		self.num_peers -= 1;
++		let mut state = self.state.lock();
++		let Some(closed) = state.connections.remove(&peer) else {
++			log::debug!(
++				target: LOG_TARGET,
++				"{}: substream closed for {peer:?} which isn't open, ignoring",
++				self.protocol,
++			);
++			return Ok(());
++		};
++		let wakers =
++			state.for_each_subscriber(|subscriber| subscriber.push_closed(peer, closed.id));
++		drop(state);
++		wake(wakers);
+ 
+ 		Ok(())
+ 	}
+@@ -581,18 +1242,47 @@ impl ProtocolHandle {
+ 		notification: Vec<u8>,
+ 	) -> Result<(), ()> {
+ 		metrics::register_notification_received(&self.metrics, &self.protocol, notification.len());
+-
+-		let mut subscribers = self.subscribers.lock();
+ 		log::trace!(target: LOG_TARGET, "{}: notification received from {peer:?}", self.protocol);
+ 
+-		subscribers.retain(|subscriber| {
+-			subscriber
+-				.unbounded_send(InnerNotificationEvent::NotificationReceived {
+-					peer,
+-					notification: notification.clone(),
+-				})
+-				.is_ok()
++		let mut state = self.state.lock();
++		let Some(connection) = state.connections.get(&peer).map(|reported| reported.id) else {
++			log::debug!(
++				target: LOG_TARGET,
++				"{}: notification received from {peer:?} without an open substream, ignoring",
++				self.protocol,
++			);
++			return Ok(());
++		};
++
++		// The notification is moved to the last subscriber rather than cloned.
++		let num_subscribers = state.subscribers.len();
++		let mut notification = Some(notification);
++		let mut index = 0;
++		let mut dropped = 0u64;
++		let wakers = state.for_each_subscriber(|subscriber| {
++			index += 1;
++			let notification = match index == num_subscribers {
++				true => notification.take(),
++				false => notification.clone(),
++			};
++			let Some(notification) = notification else { return };
++
++			if subscriber.push_notification(peer, connection, notification) == Buffering::Dropped {
++				dropped += 1;
++			}
+ 		});
++		drop(state);
++		wake(wakers);
++
++		if dropped > 0 {
++			log::debug!(
++				target: LOG_TARGET,
++				"{}: notification from {peer:?} discarded for {dropped} subscriber(s) whose buffer \
++				 is full",
++				self.protocol,
++			);
++			metrics::register_notifications_dropped(&self.metrics, &self.protocol, dropped);
++		}
+ 
+ 		Ok(())
+ 	}
+@@ -603,57 +1293,71 @@ impl ProtocolHandle {
+ 		peer: PeerId,
+ 		sink: NotificationsSink,
+ 	) -> Result<(), ()> {
+-		let mut subscribers = self.subscribers.lock();
+-
+ 		log::trace!(
+ 			target: LOG_TARGET,
+ 			"{}: notification sink replaced for {peer:?}",
+ 			self.protocol
+ 		);
+ 
+-		subscribers.retain(|subscriber| {
+-			subscriber
+-				.unbounded_send(InnerNotificationEvent::NotificationSinkReplaced {
+-					peer,
+-					sink: sink.clone(),
+-				})
+-				.is_ok()
++		let mut state = self.state.lock();
++		let Some(reported) = state.connections.get_mut(&peer) else {
++			log::error!(
++				target: LOG_TARGET,
++				"{}: notification sink replaced for {peer} but peer does not exist",
++				self.protocol
++			);
++			return Ok(());
++		};
++		reported.info.sink = sink.clone();
++		let connection = reported.id;
++
++		let wakers = state.for_each_subscriber(|subscriber| {
++			subscriber.replace_sink(peer, connection, sink.clone())
+ 		});
++		drop(state);
++		wake(wakers);
+ 
+ 		Ok(())
+ 	}
+ 
+ 	/// Get the number of connected peers.
+ 	pub fn num_peers(&self) -> usize {
+-		self.num_peers
++		self.state.lock().connections.len()
+ 	}
+ }
+ 
+ /// Create new (protocol, notification) handle pair.
+ ///
+ /// Handle pair allows `Notifications` and the protocol to communicate with each other directly.
++///
++/// Inbound notifications are buffered within [`NotificationBufferLimits::default()`], see
++/// [`notification_service_with_limits()`].
+ pub fn notification_service(
+ 	protocol: ProtocolName,
++) -> (ProtocolHandlePair, Box<dyn NotificationService>) {
++	notification_service_with_limits(protocol, NotificationBufferLimits::default())
++}
++
++/// Create new (protocol, notification) handle pair whose subscribers buffer inbound notifications
++/// within `limits`.
++///
++/// Handle pair allows `Notifications` and the protocol to communicate with each other directly.
++pub fn notification_service_with_limits(
++	protocol: ProtocolName,
++	limits: NotificationBufferLimits,
+ ) -> (ProtocolHandlePair, Box<dyn NotificationService>) {
+ 	let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE_SIZE);
+ 
+-	let (event_tx, event_rx) =
+-		tracing_unbounded(metric_label_for_protocol(&protocol).leak(), 100_000);
+-	let subscribers = Arc::new(Mutex::new(vec![event_tx]));
++	let subscriber = Arc::new(Mutex::new(Subscriber::new(protocol.clone(), limits.clone())));
++	let state = Arc::new(Mutex::new(ProtocolState {
++		limits,
++		connections: HashMap::new(),
++		next_connection_id: 0,
++		subscribers: vec![subscriber.clone()],
++	}));
+ 
+ 	(
+-		ProtocolHandlePair::new(protocol.clone(), subscribers.clone(), cmd_rx),
+-		Box::new(NotificationHandle::new(protocol.clone(), cmd_tx, event_rx, subscribers)),
++		ProtocolHandlePair::new(protocol.clone(), state.clone(), cmd_rx),
++		Box::new(NotificationHandle::new(protocol, cmd_tx, state, subscriber)),
+ 	)
+ }
+-
+-// Decorates the mpsc-notification-to-protocol metric with the name of the protocol,
+-// to be able to distiguish between different protocols in dashboards.
+-fn metric_label_for_protocol(protocol: &ProtocolName) -> String {
+-	let protocol_name = protocol.to_string();
+-	let keys = protocol_name.split("/").collect::<Vec<_>>();
+-	keys.iter()
+-		.rev()
+-		.take(2) // Last two tokens give the protocol name and version
+-		.fold("mpsc-notification-to-protocol".into(), |acc, val| format!("{}-{}", acc, val))
+-}
+diff --git a/substrate/client/network/src/protocol/notifications/service/tests.rs b/substrate/client/network/src/protocol/notifications/service/tests.rs
+index 32ccb3348ad..e284944b819 100644
+--- a/substrate/client/network/src/protocol/notifications/service/tests.rs
++++ b/substrate/client/network/src/protocol/notifications/service/tests.rs
+@@ -842,3 +842,883 @@ async fn set_handshake() {
+ 
+ 	assert!(notif.try_set_handshake(vec![1, 3, 3, 7]).is_err());
+ }
++
++/// Return the next event of `notif` if one is buffered.
++fn try_next_event(notif: &mut Box<dyn NotificationService>) -> Option<NotificationEvent> {
++	futures::FutureExt::now_or_never(notif.next_event()).flatten()
++}
++
++/// Read all the buffered events of `notif`.
++fn drain(notif: &mut Box<dyn NotificationService>) -> Vec<NotificationEvent> {
++	std::iter::from_fn(|| try_next_event(notif)).collect()
++}
++
++/// Report a substream of `peer` opened with `handshake`, and return the receiver of the
++/// synchronous notifications sent over it.
++fn open(
++	handle: &mut ProtocolHandle,
++	peer: PeerId,
++	handshake: Vec<u8>,
++) -> futures::channel::mpsc::Receiver<NotificationsSinkMessage> {
++	let (sink, _, sync_rx) = NotificationsSink::new(peer);
++	handle
++		.report_substream_opened(peer, Direction::Inbound, handshake, None, sink)
++		.unwrap();
++	sync_rx
++}
++
++/// Event read by a subscriber, in a form that can be compared.
++#[derive(Debug, Clone, PartialEq, Eq)]
++enum Ev {
++	Validate,
++	Open(Vec<u8>),
++	Close,
++	Data(Vec<u8>),
++}
++
++fn simplify(events: Vec<NotificationEvent>) -> Vec<(PeerId, Ev)> {
++	events
++		.into_iter()
++		.map(|event| match event {
++			NotificationEvent::ValidateInboundSubstream { peer, .. } => (peer.into(), Ev::Validate),
++			NotificationEvent::NotificationStreamOpened { peer, handshake, .. } => {
++				(peer.into(), Ev::Open(handshake))
++			},
++			NotificationEvent::NotificationStreamClosed { peer } => (peer.into(), Ev::Close),
++			NotificationEvent::NotificationReceived { peer, notification } => {
++				(peer.into(), Ev::Data(notification))
++			},
++		})
++		.collect()
++}
++
++fn limits(
++	max_notifications: usize,
++	max_bytes: usize,
++	max_notifications_per_peer: usize,
++	max_bytes_per_peer: usize,
++) -> NotificationBufferLimits {
++	NotificationBufferLimits {
++		max_notifications,
++		max_bytes,
++		max_notifications_per_peer,
++		max_bytes_per_peer,
++	}
++}
++
++/// Protocol handle reporting to `/proto/1`, with metrics registered in the returned registry.
++fn handle_with_metrics(
++	proto: ProtocolHandlePair,
++) -> (ProtocolHandle, prometheus_endpoint::Registry) {
++	let registry = prometheus_endpoint::Registry::new();
++	let (mut handle, _stream) = proto.split();
++	handle.set_metrics(NotificationMetrics::new(Some(&registry)));
++	(handle, registry)
++}
++
++/// Value of the dropped notifications counter of `/proto/1` in `registry`.
++fn num_dropped(registry: &prometheus_endpoint::Registry) -> u64 {
++	registry
++		.gather()
++		.iter()
++		.find(|family| family.get_name() == "substrate_sub_libp2p_notifications_dropped_total")
++		.and_then(|family| {
++			family.get_metric().iter().find(|metric| {
++				metric
++					.get_label()
++					.iter()
++					.any(|label| label.get_name() == "protocol" && label.get_value() == "/proto/1")
++			})
++		})
++		.map_or(0, |metric| metric.get_counter().get_value() as u64)
++}
++
++/// Subscriber `index` of the protocol of `handle`, in the order of creation.
++fn subscriber(handle: &ProtocolHandle, index: usize) -> Arc<Mutex<Subscriber>> {
++	handle.state.lock().subscribers[index].clone()
++}
++
++/// Content of a subscriber's buffer, recounted from its entries.
++#[derive(Debug, Default)]
++struct Recount {
++	notifications: usize,
++	bytes: usize,
++	notifications_per_peer: HashMap<PeerId, usize>,
++	bytes_per_peer: HashMap<PeerId, usize>,
++	lifecycle_events_per_peer: HashMap<PeerId, usize>,
++	live: usize,
++	tombstones: usize,
++}
++
++fn recount(subscriber: &Subscriber) -> Recount {
++	let mut recount = Recount::default();
++	for slot in &subscriber.slots {
++		let Some(event) = &slot.event else {
++			recount.tombstones += 1;
++			continue;
++		};
++		recount.live += 1;
++		match event {
++			BufferedEvent::NotificationReceived { peer, notification } => {
++				recount.notifications += 1;
++				recount.bytes += notification.len();
++				*recount.notifications_per_peer.entry(*peer).or_default() += 1;
++				*recount.bytes_per_peer.entry(*peer).or_default() += notification.len();
++			},
++			BufferedEvent::NotificationStreamOpened { peer, .. } |
++			BufferedEvent::NotificationStreamClosed { peer, .. } => {
++				*recount.lifecycle_events_per_peer.entry(*peer).or_default() += 1;
++			},
++			BufferedEvent::ValidateInboundSubstream { .. } => {},
++		}
++	}
++	recount
++}
++
++#[test]
++fn default_buffer_limits_are_within_bounds() {
++	let limits = NotificationBufferLimits::default();
++
++	assert!((1_024..=100_000).contains(&limits.max_notifications));
++	assert!((1024 * 1024..=64 * 1024 * 1024).contains(&limits.max_bytes));
++	assert!((256..=limits.max_notifications).contains(&limits.max_notifications_per_peer));
++	assert!((256 * 1024..=limits.max_bytes).contains(&limits.max_bytes_per_peer));
++}
++
++#[tokio::test]
++async fn burst_without_reads_keeps_as_many_as_the_tightest_limit_allows() {
++	// (limits, size of the notifications, number of notifications returned)
++	let cases = [
++		(limits(5, 1_000, 1_000, 1_000), 10, 5),
++		(limits(1_000, 95, 1_000, 1_000), 10, 9),
++		(limits(1_000, 100, 1_000, 1_000), 10, 10),
++		(limits(1_000, 1_000, 3, 1_000), 10, 3),
++		(limits(1_000, 1_000, 1_000, 70), 10, 7),
++		(limits(4, 1_000, 6, 35), 10, 3),
++		(limits(1_000, 1_000, 1_000, 5), 10, 0),
++		(limits(4, 0, 1_000, 0), 0, 4),
++		(limits(0, 1_000, 1_000, 1_000), 1, 0),
++	];
++
++	for (limits, size, expected) in cases {
++		let (proto, mut notif) =
++			notification_service_with_limits("/proto/1".into(), limits.clone());
++		let (mut handle, registry) = handle_with_metrics(proto);
++		let peer = PeerId::random();
++		let _sync_rx = open(&mut handle, peer, vec![1]);
++
++		for i in 0..100u8 {
++			handle.report_notification_received(peer, vec![i; size]).unwrap();
++		}
++
++		let expected_events = std::iter::once((peer, Ev::Open(vec![1])))
++			.chain((0..expected as u8).map(|i| (peer, Ev::Data(vec![i; size]))))
++			.collect::<Vec<_>>();
++		assert_eq!(simplify(drain(&mut notif)), expected_events, "{limits:?}");
++		assert_eq!(num_dropped(&registry), 100 - expected as u64, "{limits:?}");
++	}
++}
++
++#[tokio::test]
++async fn notifications_are_buffered_again_once_read() {
++	let (proto, mut notif) =
++		notification_service_with_limits("/proto/1".into(), limits(2, 1_000, 1_000, 1_000));
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peer = PeerId::random();
++	let _sync_rx = open(&mut handle, peer, vec![1]);
++
++	for i in 0..3 {
++		handle.report_notification_received(peer, vec![i]).unwrap();
++	}
++	assert_eq!(num_dropped(&registry), 1);
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![(peer, Ev::Open(vec![1])), (peer, Ev::Data(vec![0])), (peer, Ev::Data(vec![1]))],
++	);
++
++	// Reading one frees one slot.
++	handle.report_notification_received(peer, vec![3]).unwrap();
++	handle.report_notification_received(peer, vec![4]).unwrap();
++	assert_eq!(
++		simplify(try_next_event(&mut notif).into_iter().collect()),
++		vec![(peer, Ev::Data(vec![3]))]
++	);
++	handle.report_notification_received(peer, vec![5]).unwrap();
++	handle.report_notification_received(peer, vec![6]).unwrap();
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![(peer, Ev::Data(vec![4])), (peer, Ev::Data(vec![5]))],
++	);
++	assert_eq!(num_dropped(&registry), 2);
++}
++
++#[tokio::test]
++async fn notification_too_large_for_the_buffer_is_dropped_but_a_smaller_one_fits() {
++	let (proto, mut notif) =
++		notification_service_with_limits("/proto/1".into(), limits(1_000, 10, 1_000, 1_000));
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peer = PeerId::random();
++	let _sync_rx = open(&mut handle, peer, vec![1]);
++
++	handle.report_notification_received(peer, vec![0; 11]).unwrap();
++	handle.report_notification_received(peer, vec![1; 6]).unwrap();
++	handle.report_notification_received(peer, vec![2; 6]).unwrap();
++	handle.report_notification_received(peer, vec![3; 4]).unwrap();
++
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![(peer, Ev::Open(vec![1])), (peer, Ev::Data(vec![1; 6])), (peer, Ev::Data(vec![3; 4]))],
++	);
++	assert_eq!(num_dropped(&registry), 2);
++}
++
++#[tokio::test]
++async fn per_peer_limits_apply_to_each_peer_separately() {
++	let (proto, mut notif) =
++		notification_service_with_limits("/proto/1".into(), limits(5, 1_000, 2, 1_000));
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peers = [PeerId::random(), PeerId::random(), PeerId::random()];
++	let _sinks = peers.iter().map(|peer| open(&mut handle, *peer, vec![1])).collect::<Vec<_>>();
++	drain(&mut notif);
++
++	for i in 0..4 {
++		for peer in &peers {
++			handle.report_notification_received(*peer, vec![i]).unwrap();
++		}
++	}
++
++	// Two per peer, but only five in total.
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![
++			(peers[0], Ev::Data(vec![0])),
++			(peers[1], Ev::Data(vec![0])),
++			(peers[2], Ev::Data(vec![0])),
++			(peers[0], Ev::Data(vec![1])),
++			(peers[1], Ev::Data(vec![1])),
++		],
++	);
++	assert_eq!(num_dropped(&registry), 12 - 5);
++}
++
++#[tokio::test]
++async fn per_peer_byte_limit_applies_to_each_peer_separately() {
++	let (proto, mut notif) =
++		notification_service_with_limits("/proto/1".into(), limits(1_000, 1_000, 1_000, 8));
++	let (mut handle, _registry) = handle_with_metrics(proto);
++	let (peer1, peer2) = (PeerId::random(), PeerId::random());
++	let _sink1 = open(&mut handle, peer1, vec![1]);
++	let _sink2 = open(&mut handle, peer2, vec![2]);
++	drain(&mut notif);
++
++	for i in 0..3 {
++		handle.report_notification_received(peer1, vec![i; 4]).unwrap();
++		handle.report_notification_received(peer2, vec![i; 4]).unwrap();
++	}
++
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![
++			(peer1, Ev::Data(vec![0; 4])),
++			(peer2, Ev::Data(vec![0; 4])),
++			(peer1, Ev::Data(vec![1; 4])),
++			(peer2, Ev::Data(vec![1; 4])),
++		],
++	);
++}
++
++#[tokio::test]
++async fn lifecycle_events_are_never_discarded_because_of_data_limits() {
++	let (proto, mut notif) =
++		notification_service_with_limits("/proto/1".into(), limits(0, 0, 0, 0));
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peers = (0..100).map(|_| PeerId::random()).collect::<Vec<_>>();
++
++	let mut results = Vec::new();
++	for peer in &peers {
++		let ValidationCallResult::WaitForValidation(rx) =
++			handle.report_incoming_substream(*peer, vec![1]).unwrap()
++		else {
++			panic!("peerset not enabled");
++		};
++		results.push(rx);
++		let _ = open(&mut handle, *peer, vec![2]);
++		handle.report_notification_received(*peer, vec![3]).unwrap();
++		handle.report_substream_closed(*peer).unwrap();
++	}
++	assert_eq!(num_dropped(&registry), 100);
++
++	let events = drain(&mut notif);
++	assert_eq!(events.len(), 300);
++	let mut events = events.into_iter();
++	for peer in &peers {
++		match events.next() {
++			Some(NotificationEvent::ValidateInboundSubstream { peer: p, result_tx, .. }) => {
++				assert_eq!(p, (*peer).into());
++				result_tx.send(ValidationResult::Accept).unwrap();
++			},
++			event => panic!("unexpected event {event:?}"),
++		}
++		assert_eq!(
++			simplify(events.by_ref().take(2).collect()),
++			vec![(*peer, Ev::Open(vec![2])), (*peer, Ev::Close)],
++		);
++	}
++
++	for rx in results {
++		assert_eq!(rx.await.unwrap(), ValidationResult::Accept);
++	}
++}
++
++#[tokio::test]
++async fn reconnections_of_a_peer_never_observed_are_collapsed() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peer = PeerId::random();
++
++	for i in 0..1_000u32 {
++		let _ = open(&mut handle, peer, i.to_le_bytes().to_vec());
++		handle.report_notification_received(peer, vec![1]).unwrap();
++		handle.report_substream_closed(peer).unwrap();
++
++		// At most two opens and closes are buffered, and the memory used stays bounded.
++		let subscriber = subscriber(&handle, 0);
++		let subscriber = subscriber.lock();
++		let recount = recount(&subscriber);
++		assert!(recount.lifecycle_events_per_peer.get(&peer).map_or(0, |n| *n) <= 2);
++		assert!(recount.notifications <= 1);
++		assert!(recount.tombstones <= MIN_TOMBSTONES_BEFORE_COMPACTION + recount.live);
++	}
++
++	// Closed in the end: the latest connection, with its notification.
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![
++			(peer, Ev::Open(999u32.to_le_bytes().to_vec())),
++			(peer, Ev::Data(vec![1])),
++			(peer, Ev::Close)
++		],
++	);
++
++	for i in 0..10u32 {
++		let _ = open(&mut handle, peer, i.to_le_bytes().to_vec());
++		handle.report_notification_received(peer, vec![2]).unwrap();
++		handle.report_substream_closed(peer).unwrap();
++	}
++	let _ = open(&mut handle, peer, vec![7]);
++	handle.report_notification_received(peer, vec![8]).unwrap();
++
++	// Open in the end: only the latest connection is left.
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![(peer, Ev::Open(vec![7])), (peer, Ev::Data(vec![8]))],
++	);
++
++	// The notifications of collapsed connections aren't counted as dropped.
++	assert_eq!(num_dropped(&registry), 0);
++}
++
++#[tokio::test]
++async fn reconnections_of_an_observed_peer_keep_the_notifications_of_the_observed_connection() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peer = PeerId::random();
++
++	let _ = open(&mut handle, peer, vec![1]);
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Open(vec![1]))]);
++
++	handle.report_notification_received(peer, vec![10]).unwrap();
++	handle.report_substream_closed(peer).unwrap();
++	for i in 2..10u8 {
++		let _ = open(&mut handle, peer, vec![i]);
++		handle.report_notification_received(peer, vec![10 * i]).unwrap();
++		handle.report_substream_closed(peer).unwrap();
++		assert!(
++			recount(&subscriber(&handle, 0).lock())
++				.lifecycle_events_per_peer
++				.get(&peer)
++				.map_or(0, |n| *n) <=
++				2
++		);
++	}
++
++	// Closed in the end: the notification of the observed connection and its close.
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Data(vec![10])), (peer, Ev::Close)]);
++
++	let _ = open(&mut handle, peer, vec![11]);
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Open(vec![11]))]);
++
++	handle.report_notification_received(peer, vec![110]).unwrap();
++	handle.report_substream_closed(peer).unwrap();
++	for i in 12..20u8 {
++		let _ = open(&mut handle, peer, vec![i]);
++		handle.report_notification_received(peer, vec![10 * i]).unwrap();
++		handle.report_substream_closed(peer).unwrap();
++	}
++	let _ = open(&mut handle, peer, vec![20]);
++	handle.report_notification_received(peer, vec![200]).unwrap();
++
++	// Open in the end: the observed connection, then the latest one.
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![
++			(peer, Ev::Data(vec![110])),
++			(peer, Ev::Close),
++			(peer, Ev::Open(vec![20])),
++			(peer, Ev::Data(vec![200])),
++		],
++	);
++	assert_eq!(num_dropped(&registry), 0);
++}
++
++#[tokio::test]
++async fn view_matches_latest_reported_state_once_everything_is_read() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, _registry) = handle_with_metrics(proto);
++	let (peer1, peer2) = (PeerId::random(), PeerId::random());
++
++	let _ = open(&mut handle, peer1, vec![1]);
++	let _ = open(&mut handle, peer2, vec![2]);
++	assert_eq!(drain(&mut notif).len(), 2);
++
++	// Without reads: `peer1` reconnects many times and ends up connected with a replaced sink,
++	// `peer2` reconnects many times and ends up disconnected.
++	for i in 0..20u8 {
++		handle.report_substream_closed(peer1).unwrap();
++		let _ = open(&mut handle, peer1, vec![i]);
++		handle.report_substream_closed(peer2).unwrap();
++		let _ = open(&mut handle, peer2, vec![i]);
++	}
++	handle.report_substream_closed(peer2).unwrap();
++	let (sink, _, mut sync_rx) = NotificationsSink::new(peer1);
++	handle.report_notification_sink_replaced(peer1, sink).unwrap();
++
++	let mut events = simplify(drain(&mut notif));
++	events.sort_by_key(|(peer, _)| *peer);
++	let mut expected = vec![(peer1, Ev::Close), (peer1, Ev::Open(vec![19])), (peer2, Ev::Close)];
++	expected.sort_by_key(|(peer, _)| *peer);
++	assert_eq!(events, expected);
++
++	assert!(notif.message_sink(&peer2.into()).is_none());
++	notif.send_sync_notification(&peer1.into(), vec![42]);
++	assert_eq!(
++		sync_rx.try_recv().ok(),
++		Some(NotificationsSinkMessage::Notification { message: vec![42] })
++	);
++}
++
++#[tokio::test]
++async fn subscribers_are_limited_independently() {
++	let (proto, mut notif1) =
++		notification_service_with_limits("/proto/1".into(), limits(3, 1_000, 1_000, 1_000));
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let mut notif2 = notif1.clone().unwrap();
++	let notif3 = notif1.clone().unwrap();
++	let peer = PeerId::random();
++	let _sync_rx = open(&mut handle, peer, vec![1]);
++
++	let mut received1 = Vec::new();
++	for i in 0..10u8 {
++		handle.report_notification_received(peer, vec![i]).unwrap();
++		received1.extend(simplify(drain(&mut notif1)));
++	}
++
++	// `notif1` reads all of them, `notif2` and `notif3` the first three ones.
++	let expected = std::iter::once((peer, Ev::Open(vec![1])))
++		.chain((0..10).map(|i| (peer, Ev::Data(vec![i]))))
++		.collect::<Vec<_>>();
++	assert_eq!(received1, expected);
++	assert_eq!(simplify(drain(&mut notif2)), expected[..4].to_vec());
++	assert_eq!(num_dropped(&registry), 2 * 7);
++
++	// Dropping `notif3` stops delivery to it only.
++	drop(notif3);
++	assert_eq!(handle.state.lock().subscribers.len(), 2);
++	handle.report_notification_received(peer, vec![10]).unwrap();
++	handle.report_substream_closed(peer).unwrap();
++	assert_eq!(simplify(drain(&mut notif1)), vec![(peer, Ev::Data(vec![10])), (peer, Ev::Close)]);
++	assert_eq!(simplify(drain(&mut notif2)), vec![(peer, Ev::Data(vec![10])), (peer, Ev::Close)]);
++	assert_eq!(num_dropped(&registry), 2 * 7);
++}
++
++#[tokio::test]
++async fn clone_starts_with_the_view_of_the_original_and_catches_up() {
++	let (proto, mut notif1) = notification_service("/proto/1".into());
++	let (mut handle, _stream) = proto.split();
++	let (peer1, peer2, peer3, peer4) =
++		(PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
++
++	let mut sync_rx1 = open(&mut handle, peer1, vec![1]);
++	let _sync_rx2 = open(&mut handle, peer2, vec![2]);
++	let _sync_rx4 = open(&mut handle, peer4, vec![4]);
++	assert_eq!(drain(&mut notif1).len(), 3);
++
++	// Unread by `notif1`: `peer2` reconnects, `peer3` connects, `peer4` disconnects.
++	handle.report_substream_closed(peer2).unwrap();
++	let _sync_rx2 = open(&mut handle, peer2, vec![22]);
++	let _sync_rx3 = open(&mut handle, peer3, vec![3]);
++	handle.report_notification_received(peer3, vec![30]).unwrap();
++	handle.report_substream_closed(peer4).unwrap();
++
++	let mut notif2 = notif1.clone().unwrap();
++
++	// The clone starts with the view of `notif1`, so it can send to `peer1` right away.
++	notif2.send_sync_notification(&peer1.into(), vec![5]);
++	assert_eq!(
++		sync_rx1.next().await,
++		Some(NotificationsSinkMessage::Notification { message: vec![5] })
++	);
++
++	let mut events2 = simplify(drain(&mut notif2));
++	events2.sort_by_key(|(peer, _)| *peer);
++	let mut expected = vec![
++		(peer2, Ev::Close),
++		(peer2, Ev::Open(vec![22])),
++		(peer3, Ev::Open(vec![3])),
++		(peer4, Ev::Close),
++	];
++	expected.sort_by_key(|(peer, _)| *peer);
++	assert_eq!(events2, expected);
++
++	// Both receive later events, and `notif1` still has its own buffered.
++	handle.report_notification_received(peer3, vec![31]).unwrap();
++	assert_eq!(simplify(drain(&mut notif2)), vec![(peer3, Ev::Data(vec![31]))]);
++	assert_eq!(
++		simplify(drain(&mut notif1)),
++		vec![
++			(peer2, Ev::Close),
++			(peer2, Ev::Open(vec![22])),
++			(peer3, Ev::Open(vec![3])),
++			(peer3, Ev::Data(vec![30])),
++			(peer4, Ev::Close),
++			(peer3, Ev::Data(vec![31])),
++		],
++	);
++}
++
++#[tokio::test]
++async fn replaced_sink_is_used_without_reading() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, _stream) = proto.split();
++	let peer = PeerId::random();
++
++	let _old_rx = open(&mut handle, peer, vec![1]);
++	drain(&mut notif);
++	let message_sink = notif.message_sink(&peer.into()).unwrap();
++
++	let (new_sink, mut new_async_rx, mut new_rx) = NotificationsSink::new(peer);
++	handle.report_notification_sink_replaced(peer, new_sink).unwrap();
++
++	notif.send_sync_notification(&peer.into(), vec![1]);
++	message_sink.send_sync_notification(vec![2]);
++	notif.send_async_notification(&peer.into(), vec![3]).await.unwrap();
++	assert_eq!(
++		new_rx.next().await,
++		Some(NotificationsSinkMessage::Notification { message: vec![1] })
++	);
++	assert_eq!(
++		new_rx.next().await,
++		Some(NotificationsSinkMessage::Notification { message: vec![2] })
++	);
++	assert_eq!(
++		new_async_rx.next().await,
++		Some(NotificationsSinkMessage::Notification { message: vec![3] })
++	);
++}
++
++#[tokio::test]
++async fn sink_replaced_before_the_open_is_read_is_used() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, _stream) = proto.split();
++	let peer = PeerId::random();
++
++	let _old_rx = open(&mut handle, peer, vec![1]);
++	let (new_sink, _, mut new_rx) = NotificationsSink::new(peer);
++	handle.report_notification_sink_replaced(peer, new_sink).unwrap();
++
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Open(vec![1]))]);
++	notif.send_sync_notification(&peer.into(), vec![1]);
++	assert_eq!(
++		new_rx.next().await,
++		Some(NotificationsSinkMessage::Notification { message: vec![1] })
++	);
++}
++
++#[tokio::test]
++async fn waiting_subscriber_is_woken_by_reports() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, _stream) = proto.split();
++	let peer = PeerId::random();
++
++	let task = tokio::spawn(async move {
++		let mut received = Vec::new();
++		while received.len() < 3 {
++			received.push(notif.next_event().await.unwrap());
++		}
++		simplify(received)
++	});
++
++	tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++	let _sync_rx = open(&mut handle, peer, vec![1]);
++	tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++	handle.report_notification_received(peer, vec![2]).unwrap();
++	handle.report_substream_closed(peer).unwrap();
++
++	assert_eq!(
++		task.await.unwrap(),
++		vec![(peer, Ev::Open(vec![1])), (peer, Ev::Data(vec![2])), (peer, Ev::Close)],
++	);
++}
++
++#[tokio::test]
++async fn dropping_the_only_subscriber_rejects_validations() {
++	let (proto, notif) = notification_service("/proto/1".into());
++	let (handle, _stream) = proto.split();
++	let peer = PeerId::random();
++
++	let ValidationCallResult::WaitForValidation(result_rx) =
++		handle.report_incoming_substream(peer, vec![1]).unwrap()
++	else {
++		panic!("peerset not enabled");
++	};
++	drop(notif);
++	assert!(result_rx.await.is_err());
++
++	// No subscriber left.
++	assert!(handle.report_incoming_substream(peer, vec![1]).is_err());
++}
++
++#[tokio::test]
++async fn num_peers_is_shared_by_the_clones_of_the_protocol_handle() {
++	let (proto, _notif) = notification_service("/proto/1".into());
++	let (mut handle, _stream) = proto.split();
++	let other = handle.clone();
++	let (peer1, peer2) = (PeerId::random(), PeerId::random());
++
++	let _ = open(&mut handle, peer1, vec![1]);
++	let _ = open(&mut handle, peer2, vec![1]);
++	assert_eq!(other.num_peers(), 2);
++	handle.report_substream_closed(peer1).unwrap();
++	assert_eq!(other.num_peers(), 1);
++
++	// Closing a peer that isn't connected is ignored.
++	handle.report_substream_closed(peer1).unwrap();
++	assert_eq!(handle.num_peers(), 1);
++}
++
++#[tokio::test]
++async fn reported_states_without_an_open_substream_are_ignored() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peer = PeerId::random();
++
++	handle.report_notification_received(peer, vec![1]).unwrap();
++	handle.report_substream_closed(peer).unwrap();
++	let (sink, _, _) = NotificationsSink::new(peer);
++	handle.report_notification_sink_replaced(peer, sink).unwrap();
++	assert!(drain(&mut notif).is_empty());
++	assert_eq!(num_dropped(&registry), 0);
++
++	// An open while open closes the previous connection first.
++	let _ = open(&mut handle, peer, vec![1]);
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Open(vec![1]))]);
++	let _ = open(&mut handle, peer, vec![2]);
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Close), (peer, Ev::Open(vec![2]))]);
++
++	// Unless the previous connection is never observed.
++	let _ = open(&mut handle, peer, vec![3]);
++	let _ = open(&mut handle, peer, vec![4]);
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Close), (peer, Ev::Open(vec![4]))]);
++}
++
++/// Payload of the notification number `seq` of the connection `connection`, `padding` bytes
++/// larger than the minimum.
++fn payload(connection: u32, seq: u32, padding: usize) -> Vec<u8> {
++	let mut payload = connection.to_le_bytes().to_vec();
++	payload.extend(seq.to_le_bytes());
++	payload.extend(std::iter::repeat(0).take(padding));
++	payload
++}
++
++fn decode(payload: &[u8]) -> (u32, u32) {
++	(
++		u32::from_le_bytes(payload[0..4].try_into().unwrap()),
++		u32::from_le_bytes(payload[4..8].try_into().unwrap()),
++	)
++}
++
++/// What a subscriber has read, checked as it reads.
++#[derive(Default)]
++struct Observer {
++	/// Connection the subscriber observes, for each peer.
++	observed: HashMap<PeerId, u32>,
++	/// Latest connection the subscriber has observed, for each peer.
++	last_observed: HashMap<PeerId, u32>,
++	/// Notifications read, for each connection.
++	read: HashMap<u32, Vec<u32>>,
++}
++
++impl Observer {
++	fn read(&mut self, events: Vec<NotificationEvent>) {
++		for (peer, event) in simplify(events) {
++			match event {
++				Ev::Open(handshake) => {
++					let (connection, _) = decode(&[handshake.clone(), vec![0; 4]].concat());
++					assert!(self.observed.insert(peer, connection).is_none(), "open while open");
++					// Connections are observed in order.
++					assert!(self.last_observed.get(&peer).map_or(true, |last| *last < connection));
++					self.last_observed.insert(peer, connection);
++					self.read.entry(connection).or_default();
++				},
++				Ev::Close => {
++					assert!(self.observed.remove(&peer).is_some(), "close while closed");
++				},
++				Ev::Data(payload) => {
++					let (connection, seq) = decode(&payload);
++					// Only between the open and the close of its connection, in order.
++					assert_eq!(self.observed.get(&peer), Some(&connection));
++					let read = self.read.entry(connection).or_default();
++					assert!(read.last().map_or(true, |last| *last < seq));
++					read.push(seq);
++				},
++				Ev::Validate => unreachable!("no validation requested"),
++			}
++		}
++	}
++}
++
++#[tokio::test]
++async fn random_reports_and_reads_respect_the_buffering_guarantees() {
++	use rand::{rngs::StdRng, Rng, SeedableRng};
++
++	let limits = limits(6, 60, 3, 30);
++	let mut rng = StdRng::seed_from_u64(0x5eed);
++	// Make sure the interesting cases are covered.
++	let (mut num_dropped_total, mut num_collapsed_total) = (0, 0);
++
++	for iteration in 0..30 {
++		// Percentage of the steps in which the slow subscriber reads.
++		let read_percent = [2, 10, 30][iteration % 3];
++		let (proto, mut slow) = notification_service_with_limits("/proto/1".into(), limits.clone());
++		let (mut handle, registry) = handle_with_metrics(proto);
++		// Reads after every report, so it never has anything discarded.
++		let mut fast = slow.clone().unwrap();
++		let peers = [PeerId::random(), PeerId::random(), PeerId::random()];
++
++		// Latest connection of each connected peer, with the receiver of its latest sink.
++		let mut connected = HashMap::<PeerId, (u32, _)>::new();
++		let mut next_connection = 0u32;
++		// Notifications reported over each connection, and whether they were discarded.
++		let mut reported = HashMap::<u32, Vec<(u32, bool)>>::new();
++		let (mut slow_observer, mut fast_observer) = (Observer::default(), Observer::default());
++
++		for _ in 0..2_000 {
++			let peer = peers[rng.gen_range(0..peers.len())];
++			let step = rng.gen_range(0..100);
++			if step < read_percent {
++				match rng.gen_bool(0.5) {
++					true => {
++						let num = rng.gen_range(1..4);
++						let events =
++							std::iter::from_fn(|| try_next_event(&mut slow)).take(num).collect();
++						slow_observer.read(events);
++					},
++					false => slow_observer.read(drain(&mut slow)),
++				}
++			}
++			match rng.gen_range(0..100) {
++				0..=14 => match connected.remove(&peer) {
++					Some(_) => handle.report_substream_closed(peer).unwrap(),
++					None => {
++						let connection = next_connection;
++						next_connection += 1;
++						let sync_rx = open(&mut handle, peer, connection.to_le_bytes().to_vec());
++						connected.insert(peer, (connection, sync_rx));
++						reported.insert(connection, Vec::new());
++					},
++				},
++				15..=19 => {
++					if connected.contains_key(&peer) {
++						let (sink, _, sync_rx) = NotificationsSink::new(peer);
++						handle.report_notification_sink_replaced(peer, sink).unwrap();
++						connected.get_mut(&peer).unwrap().1 = sync_rx;
++					}
++				},
++				_ => {
++					let Some((connection, _)) = connected.get(&peer) else { continue };
++					let seq = reported[connection].len() as u32;
++					let notification = payload(*connection, seq, rng.gen_range(0..8));
++
++					// Discarded exactly if buffering it would exceed a limit.
++					let before = recount(&subscriber(&handle, 0).lock());
++					let size = notification.len();
++					let exceeds = before.notifications >= limits.max_notifications ||
++						before.bytes + size > limits.max_bytes ||
++						before.notifications_per_peer.get(&peer).map_or(0, |n| *n) >=
++							limits.max_notifications_per_peer ||
++						before.bytes_per_peer.get(&peer).map_or(0, |n| *n) + size >
++							limits.max_bytes_per_peer;
++
++					let dropped_before = num_dropped(&registry);
++					handle.report_notification_received(peer, notification).unwrap();
++					let dropped = num_dropped(&registry) - dropped_before;
++					assert_eq!(dropped, u64::from(exceeds));
++					reported.get_mut(connection).unwrap().push((seq, exceeds));
++				},
++			}
++			fast_observer.read(drain(&mut fast));
++
++			let slow_subscriber = subscriber(&handle, 0);
++			let recount = recount(&slow_subscriber.lock());
++			assert!(recount.notifications <= limits.max_notifications);
++			assert!(recount.bytes <= limits.max_bytes);
++			assert!(recount
++				.notifications_per_peer
++				.values()
++				.all(|n| *n <= limits.max_notifications_per_peer));
++			assert!(recount.bytes_per_peer.values().all(|n| *n <= limits.max_bytes_per_peer));
++			assert!(recount.lifecycle_events_per_peer.values().all(|n| *n <= 2));
++			assert!(recount.tombstones <= MIN_TOMBSTONES_BEFORE_COMPACTION + recount.live);
++		}
++		slow_observer.read(drain(&mut slow));
++
++		for (observer, notif) in [(&slow_observer, &mut slow), (&fast_observer, &mut fast)] {
++			// Every notification of an observed connection is read, except the discarded ones.
++			for (connection, read) in &observer.read {
++				let expected = reported[connection]
++					.iter()
++					.filter(|(_, dropped)| !dropped || std::ptr::eq(observer, &fast_observer))
++					.map(|(seq, _)| *seq)
++					.collect::<Vec<_>>();
++				assert_eq!(read, &expected);
++			}
++
++			// The view matches the latest reported state.
++			for peer in &peers {
++				match connected.get_mut(peer) {
++					Some((connection, sync_rx)) => {
++						assert_eq!(observer.observed.get(peer), Some(&*connection));
++						notif.send_sync_notification(&(*peer).into(), vec![42]);
++						assert_eq!(
++							sync_rx.try_recv().ok(),
++							Some(NotificationsSinkMessage::Notification { message: vec![42] })
++						);
++					},
++					None => {
++						assert!(!observer.observed.contains_key(peer));
++						assert!(notif.message_sink(&(*peer).into()).is_none());
++					},
++				}
++			}
++		}
++
++		// The subscriber reading after every report observes every connection and notification.
++		assert_eq!(fast_observer.read.len(), reported.len());
++
++		num_dropped_total += num_dropped(&registry);
++		num_collapsed_total += reported.len() - slow_observer.read.len();
++	}
++
++	assert!(num_dropped_total > 100, "{num_dropped_total}");
++	assert!(num_collapsed_total > 100, "{num_collapsed_total}");
++}
+diff --git a/substrate/client/network/src/service/metrics.rs b/substrate/client/network/src/service/metrics.rs
+index d5ef3d0be9d..94fd73c448a 100644
+--- a/substrate/client/network/src/service/metrics.rs
++++ b/substrate/client/network/src/service/metrics.rs
+@@ -328,6 +328,13 @@ impl NotificationMetrics {
+ 		}
+ 	}
+ 
++	/// Register `count` received notifications discarded for subscribers whose buffer is full.
++	pub fn register_notifications_dropped(&self, protocol: &ProtocolName, count: u64) {
++		if let Some(metrics) = &self.metrics {
++			metrics.notifications_dropped_total.with_label_values(&[protocol]).inc_by(count);
++		}
++	}
++
+ 	/// Update the number of connected peers per direction and reservation status.
+ 	pub fn set_peerset_num_connected(
+ 		&self,
+@@ -381,6 +388,9 @@ struct InnerNotificationMetrics {
+ 	/// In/outbound notification sizes.
+ 	pub notifications_sizes: HistogramVec,
+ 
++	/// Total number of received notifications discarded for subscribers whose buffer is full.
++	pub notifications_dropped_total: CounterVec<U64>,
++
+ 	/// Number of connected peers per direction, reservation status and protocol.
+ 	pub peerset_num_connected: GaugeVec<U64>,
+ 
+@@ -425,6 +435,17 @@ impl InnerNotificationMetrics {
+ 				)?,
+ 				registry,
+ 			)?,
++			notifications_dropped_total: prometheus::register(
++				CounterVec::new(
++					Opts::new(
++						"substrate_sub_libp2p_notifications_dropped_total",
++						"Total number of received notifications discarded, once for each \
++						 subscriber of the protocol whose buffer of unread notifications is full",
++					),
++					&["protocol"],
++				)?,
++				registry,
++			)?,
+ 			peerset_num_connected: prometheus::register(
+ 				GaugeVec::new(
+ 					Opts::new(
+diff --git a/substrate/client/network/src/service/out_events.rs b/substrate/client/network/src/service/out_events.rs
+index 2f77cd6facd..fc186f39f9e 100644
+--- a/substrate/client/network/src/service/out_events.rs
++++ b/substrate/client/network/src/service/out_events.rs
+@@ -30,6 +30,15 @@
+ //! [`OutChannels::push`] to put the sender within a [`OutChannels`].
+ //! - Send events by calling [`OutChannels::send`]. Events are cloned for each sender in the
+ //! collection.
++//!
++//! # Bounded delivery
++//!
++//! Each receiver holds at most `capacity` undelivered events, `capacity` being given to
++//! [`channel`]. An event sent while a receiver holds that many is discarded for that receiver
++//! only, and counted by `substrate_sub_libp2p_out_events_events_total` with
++//! `action="dropped"`. Receivers are independent of each other: a slow receiver doesn't delay
++//! or drop the events of the others. The initial events given to [`OutChannels::push_with`] are
++//! all delivered, before any later event, however many there are.
+ 
+ use crate::event::Event;
+ 
+@@ -49,14 +58,17 @@ pub const LOG_TARGET: &str = "sub-libp2p::out_events";
+ 
+ /// Creates a new channel that can be associated to a [`OutChannels`].
+ ///
+-/// The name is used in Prometheus reports, the queue size threshold is used
+-/// to warn if there are too many unprocessed events in the channel.
+-pub fn channel(name: &'static str, queue_size_warning: usize) -> (Sender, Receiver) {
++/// The name is used in Prometheus reports and logs. `capacity` is the maximum number of
++/// undelivered events of the receiver: an event sent while the receiver holds that many is
++/// discarded for it.
++pub fn channel(name: &'static str, capacity: usize) -> (Sender, Receiver) {
++	// Bounded by `OutChannels::send`, which also has to deliver all the initial events of
++	// `OutChannels::push_with`, however many there are.
+ 	let (tx, rx) = async_channel::unbounded();
+ 	let tx = Sender {
+ 		inner: tx,
+ 		name,
+-		queue_size_warning,
++		capacity,
+ 		warning_fired: SenderWarningState::NotFired,
+ 		creation_backtrace: Backtrace::force_capture(),
+ 		metrics: None,
+@@ -70,7 +82,7 @@ pub fn channel(name: &'static str, queue_size_warning: usize) -> (Sender, Receiv
+ enum SenderWarningState {
+ 	/// The warning has not been fired yet.
+ 	NotFired,
+-	/// The warning has been fired, and the channel is full
++	/// The warning has been fired, and the channel is full.
+ 	FiredFull,
+ 	/// The warning has been fired and the channel is not full anymore.
+ 	FiredFree,
+@@ -87,8 +99,8 @@ pub struct Sender {
+ 	inner: async_channel::Sender<Event>,
+ 	/// Name to identify the channel (e.g., in Prometheus and logs).
+ 	name: &'static str,
+-	/// Threshold queue size to generate an error message in the logs.
+-	queue_size_warning: usize,
++	/// Maximum number of undelivered events of the receiver.
++	capacity: usize,
+ 	/// We generate the error message only once to not spam the logs after the first error.
+ 	/// Subsequently we indicate channel fullness on debug level.
+ 	warning_fired: SenderWarningState,
+@@ -183,11 +195,16 @@ impl OutChannels {
+ 
+ 	/// Sends `events` to a new [`Sender`] and then adds it to the collection, so that a subscriber
+ 	/// that arrives late still learns the state these events describe.
++	///
++	/// All of `events` are delivered, before any event sent later, even if there are more of them
++	/// than the capacity of the channel. Events sent later are discarded for the receiver until it
++	/// holds fewer undelivered events than the capacity.
+ 	pub fn push_with(&mut self, sender: Sender, events: impl IntoIterator<Item = Event>) {
+ 		for event in events {
+ 			if let Some(metrics) = &self.metrics {
+ 				metrics.event_in(&event, sender.name);
+ 			}
++			// The channel is unbounded, so this only fails if the receiver has been dropped.
+ 			if sender.inner.try_send(event).is_err() {
+ 				return;
+ 			}
+@@ -196,47 +213,83 @@ impl OutChannels {
+ 	}
+ 
+ 	/// Sends an event.
++	///
++	/// The event is discarded for each receiver that holds as many undelivered events as the
++	/// capacity of its channel.
+ 	pub fn send(&mut self, event: Event) {
++		let metrics = &self.metrics;
++
+ 		self.event_streams.retain_mut(|sender| {
++			// `OutChannels` is the only producer, so the number of undelivered events can only
++			// decrease until the event is sent.
+ 			let current_pending = sender.inner.len();
+-			if current_pending >= sender.queue_size_warning {
+-				if sender.warning_fired == SenderWarningState::NotFired {
+-					error!(
+-						"The number of unprocessed events in channel `{}` exceeded {}.\n\
+-						 The channel was created at:\n{:}\n
+-						 The last event was sent from:\n{:}",
+-						sender.name,
+-						sender.queue_size_warning,
+-						sender.creation_backtrace,
+-						Backtrace::force_capture(),
+-					);
+-				} else if sender.warning_fired == SenderWarningState::FiredFree {
+-					// We don't want to spam the logs, so we only log on debug level
+-					debug!(
+-						target: LOG_TARGET,
+-						"Channel `{}` is overflowed again. Number of events: {}",
+-						sender.name, current_pending
+-					);
++			if current_pending >= sender.capacity {
++				if sender.inner.is_closed() {
++					return false;
+ 				}
+-				sender.warning_fired = SenderWarningState::FiredFull;
+-			} else if sender.warning_fired == SenderWarningState::FiredFull &&
+-				current_pending < sender.queue_size_warning.wrapping_div(2)
+-			{
+-				sender.warning_fired = SenderWarningState::FiredFree;
+-				debug!(
+-					target: LOG_TARGET,
+-					"Channel `{}` is no longer overflowed. Number of events: {}",
+-					sender.name, current_pending
+-				);
++
++				sender.report_full(current_pending);
++				if let Some(metrics) = metrics {
++					metrics.event_dropped(&event, sender.name);
++				}
++				return true;
+ 			}
++			sender.report_not_full(current_pending);
+ 
+-			sender.inner.try_send(event.clone()).is_ok()
++			// The channel is unbounded, so this only fails if the receiver has been dropped.
++			if sender.inner.try_send(event.clone()).is_err() {
++				return false;
++			}
++			if let Some(metrics) = metrics {
++				metrics.event_in(&event, sender.name);
++			}
++			true
+ 		});
++	}
++}
+ 
+-		if let Some(metrics) = &self.metrics {
+-			for ev in &self.event_streams {
+-				metrics.event_in(&event, ev.name);
+-			}
++impl Sender {
++	/// Log that an event is discarded because the receiver holds `current_pending` events.
++	fn report_full(&mut self, current_pending: usize) {
++		match self.warning_fired {
++			SenderWarningState::NotFired => {
++				error!(
++					"The number of unprocessed events in channel `{}` reached its capacity of {}, \
++					 events are being dropped.\n\
++					 The channel was created at:\n{:}\n
++					 The last event was sent from:\n{:}",
++					self.name,
++					self.capacity,
++					self.creation_backtrace,
++					Backtrace::force_capture(),
++				);
++			},
++			SenderWarningState::FiredFree => {
++				// We don't want to spam the logs, so we only log on debug level
++				debug!(
++					target: LOG_TARGET,
++					"Channel `{}` is overflowed again, events are being dropped. Number of \
++					 events: {}",
++					self.name, current_pending
++				);
++			},
++			SenderWarningState::FiredFull => {},
++		}
++		self.warning_fired = SenderWarningState::FiredFull;
++	}
++
++	/// Log that the channel is no longer full, once the receiver holds fewer than half its
++	/// capacity.
++	fn report_not_full(&mut self, current_pending: usize) {
++		if self.warning_fired == SenderWarningState::FiredFull &&
++			current_pending < self.capacity.wrapping_div(2)
++		{
++			self.warning_fired = SenderWarningState::FiredFree;
++			debug!(
++				target: LOG_TARGET,
++				"Channel `{}` is no longer overflowed. Number of events: {}",
++				self.name, current_pending
++			);
+ 		}
+ 	}
+ }
+@@ -274,14 +327,35 @@ fn format_label(prefix: &str, protocol: &str, callback: impl FnOnce(&str)) {
+ 	});
+ }
+ 
++/// Label identifying the kind of `event` in `events_total`, passed to `callback`.
++///
++/// The label of an [`Event::NotificationsReceived`] is the one of its first message.
++fn with_event_label(event: &Event, callback: impl FnOnce(&str)) {
++	match event {
++		Event::Dht(_) => callback("dht"),
++		Event::PeersDiscovered(_) => callback("peers-discovered"),
++		Event::PeerIdentified { .. } => callback("peer-identified"),
++		Event::NotificationStreamOpened { protocol, .. } => {
++			format_label("notif-open-", protocol, callback)
++		},
++		Event::NotificationStreamClosed { protocol, .. } => {
++			format_label("notif-closed-", protocol, callback)
++		},
++		Event::NotificationsReceived { messages, .. } => match messages.first() {
++			Some((protocol, _)) => format_label("notif-", protocol, callback),
++			None => callback("notif"),
++		},
++	}
++}
++
+ impl Metrics {
+ 	fn register(registry: &Registry) -> Result<Self, PrometheusError> {
+ 		Ok(Self {
+ 			events_total: register(CounterVec::new(
+ 				Opts::new(
+ 					"substrate_sub_libp2p_out_events_events_total",
+-					"Number of broadcast network events that have been sent or received across all \
+-					 channels"
++					"Number of broadcast network events that have been sent, received or dropped \
++					 across all channels"
+ 				),
+ 				&["event_name", "action", "name"]
+ 			)?, registry)?,
+@@ -337,6 +411,13 @@ impl Metrics {
+ 		}
+ 	}
+ 
++	/// Count `event` as discarded for the receiver of the channel `name`.
++	fn event_dropped(&self, event: &Event, name: &str) {
++		with_event_label(event, |event_label| {
++			self.events_total.with_label_values(&[event_label, "dropped", name]).inc();
++		});
++	}
++
+ 	fn event_out(&self, event: &Event, name: &str) {
+ 		match event {
+ 			Event::Dht(_) => {
+@@ -377,3 +458,173 @@ impl Metrics {
+ 		}
+ 	}
+ }
++
++#[cfg(test)]
++mod tests {
++	use super::*;
++	use sc_network_types::PeerId;
++
++	/// Event identified by `id`.
++	fn event(id: usize) -> Event {
++		Event::PeersDiscovered(vec![PeerId::random(); id])
++	}
++
++	/// Identifier of an event created by [`event`].
++	fn id(event: &Event) -> usize {
++		match event {
++			Event::PeersDiscovered(peers) => peers.len(),
++			event => panic!("unexpected event: {event:?}"),
++		}
++	}
++
++	/// Read the events `receiver` holds.
++	fn read(receiver: &mut Receiver) -> Vec<usize> {
++		std::iter::from_fn(|| receiver.next().now_or_never().flatten())
++			.map(|event| id(&event))
++			.collect()
++	}
++
++	/// Value of the dropped events counter of the channel `name`, all events together.
++	fn dropped(registry: &Registry, name: &str) -> u64 {
++		registry
++			.gather()
++			.iter()
++			.filter(|family| family.get_name() == "substrate_sub_libp2p_out_events_events_total")
++			.flat_map(|family| family.get_metric())
++			.filter(|metric| {
++				let label = |key: &str| {
++					metric
++						.get_label()
++						.iter()
++						.find(|label| label.get_name() == key)
++						.map(|label| label.get_value().to_owned())
++				};
++				label("action").as_deref() == Some("dropped") &&
++					label("name").as_deref() == Some(name)
++			})
++			.map(|metric| metric.get_counter().get_value() as u64)
++			.sum()
++	}
++
++	#[test]
++	fn events_beyond_capacity_are_dropped_until_the_receiver_reads() {
++		let registry = Registry::new();
++		let mut channels = OutChannels::new(Some(&registry)).unwrap();
++		let (tx, mut rx) = channel("test", 3);
++		channels.push(tx);
++
++		for i in 1..=5 {
++			channels.send(event(i));
++		}
++		assert_eq!(dropped(&registry, "test"), 2);
++		assert_eq!(read(&mut rx), vec![1, 2, 3]);
++
++		// Once read, later events are delivered again.
++		for i in 6..=7 {
++			channels.send(event(i));
++		}
++		assert_eq!(read(&mut rx), vec![6, 7]);
++		assert_eq!(dropped(&registry, "test"), 2);
++
++		// Reading part of the events frees as many slots.
++		for i in 8..=11 {
++			channels.send(event(i));
++		}
++		assert_eq!(rx.next().now_or_never().flatten().map(|e| id(&e)), Some(8));
++		channels.send(event(12));
++		channels.send(event(13));
++		assert_eq!(read(&mut rx), vec![9, 10, 12]);
++		// `11` and `13` were sent while the receiver was full.
++		assert_eq!(dropped(&registry, "test"), 4);
++	}
++
++	#[test]
++	fn dropped_events_are_counted_once_whatever_their_kind() {
++		let registry = Registry::new();
++		let mut channels = OutChannels::new(Some(&registry)).unwrap();
++		let (tx, mut rx) = channel("test", 0);
++		channels.push(tx);
++
++		channels.send(Event::NotificationsReceived {
++			remote: PeerId::random(),
++			messages: vec![("/a".into(), vec![1].into()), ("/b".into(), vec![2].into())],
++		});
++		channels.send(Event::NotificationsReceived { remote: PeerId::random(), messages: vec![] });
++		channels.send(Event::NotificationStreamClosed {
++			remote: PeerId::random(),
++			protocol: "/a".into(),
++		});
++		channels.send(event(1));
++
++		assert_eq!(dropped(&registry, "test"), 4);
++		assert!(rx.next().now_or_never().is_none());
++	}
++
++	#[test]
++	fn receivers_are_limited_independently() {
++		let registry = Registry::new();
++		let mut channels = OutChannels::new(Some(&registry)).unwrap();
++		let (slow_tx, mut slow_rx) = channel("slow", 2);
++		let (fast_tx, mut fast_rx) = channel("fast", 2);
++		let (dropped_tx, dropped_rx) = channel("dropped", 2);
++		channels.push(slow_tx);
++		channels.push(fast_tx);
++		channels.push(dropped_tx);
++		drop(dropped_rx);
++
++		let mut received = Vec::new();
++		for i in 1..=10 {
++			channels.send(event(i));
++			received.extend(read(&mut fast_rx));
++		}
++
++		assert_eq!(received, (1..=10).collect::<Vec<_>>());
++		assert_eq!(read(&mut slow_rx), vec![1, 2]);
++		assert_eq!(dropped(&registry, "slow"), 8);
++		assert_eq!(dropped(&registry, "fast"), 0);
++		assert_eq!(dropped(&registry, "dropped"), 0);
++		assert_eq!(channels.event_streams.len(), 2);
++	}
++
++	#[test]
++	fn dropped_full_receiver_is_forgotten() {
++		let registry = Registry::new();
++		let mut channels = OutChannels::new(Some(&registry)).unwrap();
++		let (tx, rx) = channel("test", 1);
++		channels.push(tx);
++
++		channels.send(event(1));
++		drop(rx);
++		channels.send(event(2));
++		assert!(channels.event_streams.is_empty());
++		assert_eq!(dropped(&registry, "test"), 0);
++	}
++
++	#[test]
++	fn all_initial_events_are_delivered_first() {
++		let registry = Registry::new();
++		let mut channels = OutChannels::new(Some(&registry)).unwrap();
++		let (tx, mut rx) = channel("test", 2);
++		channels.push_with(tx, (1..=5).map(event));
++
++		// The receiver holds more than its capacity, so later events are dropped until it reads.
++		channels.send(event(6));
++		assert_eq!(dropped(&registry, "test"), 1);
++		assert_eq!(read(&mut rx), vec![1, 2, 3, 4, 5]);
++
++		channels.send(event(7));
++		channels.send(event(8));
++		channels.send(event(9));
++		assert_eq!(read(&mut rx), vec![7, 8]);
++		assert_eq!(dropped(&registry, "test"), 2);
++	}
++
++	#[test]
++	fn push_with_dropped_receiver_does_not_register_it() {
++		let mut channels = OutChannels::new(None).unwrap();
++		let (tx, rx) = channel("test", 2);
++		drop(rx);
++		channels.push_with(tx, (1..=5).map(event));
++		assert!(channels.event_streams.is_empty());
++	}
++}
