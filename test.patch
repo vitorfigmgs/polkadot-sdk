@@ -2898,7 +2898,7 @@ index 00000000000..8d0fd543bd5
 +export no_proxy="127.0.0.1,localhost,::1"
 +
 +SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-+WORKSPACE="${WORKSPACE:-/workspace}"
++WORKSPACE="${WORKSPACE:-/app}"
 +
 +OUTPUT_PATH=""
 +TARGET=""
