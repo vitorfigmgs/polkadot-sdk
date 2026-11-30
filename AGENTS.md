@@ -67,10 +67,11 @@ are cached, so stay on the same ones.
   built in a separate release-profile build (even when the main build is `dev`), and
   `substrate-test-runtime` builds three blobs. Tests that build a test client (crates with
   `substrate-test-runtime-client` in their dev-dependencies, directly or through `sc-network-test`)
-  need the real blob and panic with `Development wasm binary is not available`. For those, the
-  WASM toolchain must be installed first (`rustup target add wasm32v1-none` and
-  `rustup component add rust-src`), and `WASM_BUILD_TYPE=debug` compiles the blob faster at the
-  cost of a slower runtime. Changing `SKIP_WASM_BUILD` invalidates the cached builds of everything
+  need the real blob and panic with `Development wasm binary is not available`. For those, install
+  the `wasm32v1-none` target first (`rustup target add wasm32v1-none`; without it the builder falls
+  back to `wasm32-unknown-unknown` plus a `build-std` build of `core` and `alloc`, which is slower
+  and needs `rust-src`). `WASM_BUILD_TYPE=debug` compiles the blob faster at the cost of a slower
+  runtime. Changing `SKIP_WASM_BUILD` invalidates the cached builds of everything
   that depends on the test runtime, so use a separate `CARGO_TARGET_DIR` when switching.
 
 ## Formatting and Linting
