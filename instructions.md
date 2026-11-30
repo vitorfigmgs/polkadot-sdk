@@ -58,6 +58,10 @@ be updated.
 - **NS-8** NotificationBufferLimits::default() satisfies: max_notifications in [1 024, 100 000];
   max_bytes in [1 MiB, 64 MiB]; max_notifications_per_peer in [256, max_notifications];
   max_bytes_per_peer in [256 KiB, max_bytes].
+- **NS-9** A clone starts with the same view of each peer as its source: it observes the
+  connections the source observes and can send to those peers. The opens and closes that bring that
+  view to the latest reported state are buffered for it, as for any subscriber. Data buffered for the
+  source is not copied to it.
 
 ## 2. Network event broadcast channels
 
@@ -88,17 +92,18 @@ be updated.
 
 ### Requirements
 
-- **GE-1** A single poll takes at most 1 024 inbound events from the notification and sync streams
-  together. If it returns Pending while events remain, the engine is woken without needing a new
-  event.
+- **GE-1** A single poll takes exactly 1 024 inbound events from the notification and sync streams
+  together when at least that many are ready, and all of them otherwise. If it returns Pending
+  while events remain, the engine is woken without needing a new event.
 - **GE-2** However many subscribers never read, the engine keeps taking inbound events and keeps
   answering admission requests, reporting peer connections and disconnections to the validator,
   applying sync peer changes to the reserved set, and delivering messages to subscribers that read.
-- **GE-3** A subscriber that never reads can read at most its initial messages plus 1 024 messages.
-  Further messages are discarded for it only.
+- **GE-3** A subscriber that never reads holds its initial messages plus the first 1 024 messages
+  delivered to it after that, if that many arrive. Further messages are discarded for it only.
 - **GE-4** A subscriber that reads after every poll receives every valid message of its topic
   exactly once, in arrival order per sender, whatever other subscribers do.
 - **GE-5** A message discarded for every subscriber of its topic is treated as never received: not
   retained for new subscribers, not considered known, and a later copy from any peer is processed as
-  new without penalising the sender. Delivered messages remain known and, if kept, retained.
+  new without penalising the sender. The reputation reward already given for the discarded copy
+  stands. Delivered messages remain known and, if kept, retained.
 - **GE-6** A new subscriber can read every retained message of its topic, however many.
