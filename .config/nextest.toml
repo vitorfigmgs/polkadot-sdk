@@ -108,6 +108,14 @@ store-success-output = false
 # <description> element.
 store-failure-output = true
 
+# Profile for interactive and automated (agent) runs: `cargo nextest run --profile agent ...`.
+# The `default` profile above is tuned for CI: it re-runs every failing test 5 times and only
+# reports hung tests as slow, so a failing or hanging test can cost hours. This profile reports a
+# failure once and kills a test that runs for more than 5 minutes (5 periods of 60s).
+[profile.agent]
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # This profile is activated if MIRI_SYSROOT is set.
 [profile.default-miri]
 # Miri tests take up a lot of memory, so only run 1 test at a time by default.

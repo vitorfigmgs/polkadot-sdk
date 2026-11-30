@@ -49,6 +49,30 @@ cargo build -p kitchensink-runtime --release --features runtime-benchmarks
 cargo test --workspace --profile testnet
 ```
 
+### Keeping test runs short
+
+A cold build of this workspace takes a long time, and most slow runs come from building more, or
+differently, than needed. In a sandbox, only the build profile and packages that were precompiled
+are cached, so stay on the same ones.
+
+- Test one crate at a time with `cargo nextest run -p <crate> --lib --tests`, and add a test name
+  filter while iterating. Do not use `--workspace`, `--all-features`, `--release` or
+  `--profile testnet` for iteration: each is a different, unshared build of the whole dependency
+  tree. The `--profile testnet` command above is meant for CI and full runs.
+- Add `--profile agent` (see `.config/nextest.toml`): it does not retry failures (the default
+  profile re-runs a failing test 5 times) and kills tests that hang for more than 5 minutes.
+- Run long commands in the background with `timeout`, send the output to a log file, and read the
+  log, rather than waiting on one blocking call.
+- If `SKIP_WASM_BUILD=1` is already set in the environment, leave it set: the runtime WASM is
+  built in a separate release-profile build (even when the main build is `dev`), and
+  `substrate-test-runtime` builds three blobs. Tests that build a test client (crates with
+  `substrate-test-runtime-client` in their dev-dependencies, directly or through `sc-network-test`)
+  need the real blob and panic with `Development wasm binary is not available`. For those, the
+  WASM toolchain must be installed first (`rustup target add wasm32v1-none` and
+  `rustup component add rust-src`), and `WASM_BUILD_TYPE=debug` compiles the blob faster at the
+  cost of a slower runtime. Changing `SKIP_WASM_BUILD` invalidates the cached builds of everything
+  that depends on the test runtime, so use a separate `CARGO_TARGET_DIR` when switching.
+
 ## Formatting and Linting
 
 ```bash
