@@ -448,14 +448,13 @@ index de1c443d934..c36375a4c36 100644
  		}
  
  		fn sync_num_connected(&self) -> usize {
-@@ -534,9 +561,8 @@ mod tests {
+@@ -534,9 +561,7 @@ mod tests {
  			unimplemented!();
  		}
  
 -		fn send_sync_notification(&mut self, _peer: &PeerId, _notification: Vec<u8>) {
 -			unimplemented!();
 -		}
-+		// Messages are periodically rebroadcast, which tests may run long enough to see.
 +		fn send_sync_notification(&mut self, _peer: &PeerId, _notification: Vec<u8>) {}
  
  		async fn send_async_notification(
