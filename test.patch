@@ -15,7 +15,7 @@ new file mode 100644
 index 00000000000..2fce189bc94
 --- /dev/null
 +++ b/substrate/client/network-gossip/src/bridge_tests_ote5mc.rs
-@@ -0,0 +1,803 @@
+@@ -0,0 +1,944 @@
 +// This file is part of Substrate.
 +
 +// Copyright (C) Parity Technologies (UK) Ltd.
@@ -324,6 +324,42 @@ index 00000000000..2fce189bc94
 +	}
 +}
 +
++/// Validator that processes every message under the default topic without keeping it.
++struct DiscardAll;
++
++impl Validator<Block> for DiscardAll {
++	fn validate(
++		&self,
++		_context: &mut dyn ValidatorContext<Block>,
++		_sender: &PeerId,
++		_data: &[u8],
++	) -> ValidationResult<H256> {
++		ValidationResult::ProcessAndDiscard(H256::default())
++	}
++}
++
++/// Validator that re-broadcasts every message it validates under the default topic, as the
++/// GRANDPA validator does, which retains the message.
++struct Rebroadcasting {
++	keep: bool,
++}
++
++impl Validator<Block> for Rebroadcasting {
++	fn validate(
++		&self,
++		context: &mut dyn ValidatorContext<Block>,
++		_sender: &PeerId,
++		data: &[u8],
++	) -> ValidationResult<H256> {
++		context.broadcast_message(H256::default(), data.to_vec(), false);
++		if self.keep {
++			ValidationResult::ProcessAndKeep(H256::default())
++		} else {
++			ValidationResult::ProcessAndDiscard(H256::default())
++		}
++	}
++}
++
 +/// Validator that keeps all messages under the default topic and records connections.
 +#[derive(Default)]
 +struct RecordingValidator {
@@ -539,12 +575,17 @@ index 00000000000..2fce189bc94
 +
 +	let mut received = Vec::new();
 +	block_on(poll_fn(|cx| {
-+		while harness.num_taken() < total {
++		// Every poll takes at least one event while there are some, so this many polls suffice.
++		for _ in 0..total {
++			if harness.num_taken() >= total {
++				break;
++			}
 +			harness.poll(cx);
 +			received.extend(drain(&mut reader));
 +		}
 +		Poll::Ready(())
 +	}));
++	assert_eq!(harness.num_taken(), total);
 +
 +	for result_rx in results {
 +		assert_eq!(
@@ -609,7 +650,6 @@ index 00000000000..2fce189bc94
 +	harness.run();
 +	assert!(drain(&mut late).is_empty());
 +	assert!(drain(&mut idle).is_empty());
-+	assert!(harness.reports(peer_b).is_empty());
 +	assert_eq!(harness.reports(peer_a).last(), Some(&DUPLICATE_GOSSIP));
 +	assert_eq!(
 +		drain(&mut harness.engine.messages_for(topic)),
@@ -669,6 +709,99 @@ index 00000000000..2fce189bc94
 +}
 +
 +#[test]
++fn processed_message_discarded_for_every_subscriber_is_forgotten() {
++	let mut harness = Harness::new(Arc::new(DiscardAll));
++	let topic = H256::default();
++	let peer = PeerId::random();
++	harness.open(peer);
++
++	let mut idle = harness.engine.messages_for(topic);
++	let filling = (0..MAX_BUFFERED_MESSAGES_PER_SUBSCRIBER as u32)
++		.map(|i| i.to_le_bytes().to_vec())
++		.collect::<Vec<_>>();
++	for message in &filling {
++		harness.receive(peer, message.clone());
++	}
++	let message = vec![1, 2, 3, 4, 5];
++	harness.receive(peer, message.clone());
++	harness.run();
++
++	// The only subscriber had no room for the last message, and no message is kept.
++	let success = |n| vec![GOSSIP_SUCCESS; n];
++	assert_eq!(harness.reports(peer), success(filling.len() + 1));
++	assert_eq!(drain(&mut idle), filling);
++	assert!(drain(&mut harness.engine.messages_for(topic)).is_empty());
++
++	// A later copy is processed as new, rewarded rather than penalised, and delivered to the
++	// subscriber, which has room for it now.
++	harness.receive(peer, message.clone());
++	harness.run();
++	assert_eq!(harness.reports(peer), success(filling.len() + 2));
++	assert_eq!(drain(&mut idle), vec![message]);
++	assert!(drain(&mut harness.engine.messages_for(topic)).is_empty());
++}
++
++#[test]
++fn rebroadcast_message_discarded_for_every_subscriber_is_forgotten() {
++	for keep in [false, true] {
++		let mut harness = Harness::new(Arc::new(Rebroadcasting { keep }));
++		let topic = H256::default();
++		let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
++		harness.open(peer_a);
++		harness.open(peer_b);
++
++		let mut idle = harness.engine.messages_for(topic);
++		let filling = (0..MAX_BUFFERED_MESSAGES_PER_SUBSCRIBER as u32)
++			.map(|i| i.to_le_bytes().to_vec())
++			.collect::<Vec<_>>();
++		for message in &filling {
++			harness.receive(peer_a, message.clone());
++		}
++		let message = vec![1, 2, 3, 4, 5];
++		harness.receive(peer_a, message.clone());
++		harness.run();
++
++		let success = |n| vec![GOSSIP_SUCCESS; n];
++		assert_eq!(harness.reports(peer_a), success(filling.len() + 1), "keep: {keep}");
++
++		// The validator retained the message, but it was discarded for the only subscriber, so
++		// a new subscriber is only given the other messages.
++		let mut late = harness.engine.messages_for(topic);
++		assert_eq!(drain(&mut late), filling, "keep: {keep}");
++		assert_eq!(drain(&mut idle), filling, "keep: {keep}");
++
++		// A copy from another peer is new: rewarded, delivered and retained.
++		harness.receive(peer_b, message.clone());
++		harness.run();
++		assert_eq!(harness.reports(peer_b), success(1), "keep: {keep}");
++		assert_eq!(drain(&mut idle), vec![message.clone()], "keep: {keep}");
++		assert_eq!(drain(&mut late), vec![message.clone()], "keep: {keep}");
++		assert_eq!(
++			drain(&mut harness.engine.messages_for(topic)),
++			[filling, vec![message]].concat(),
++			"keep: {keep}",
++		);
++	}
++}
++
++#[test]
++fn new_subscriber_reads_every_message_received_while_it_had_none() {
++	let mut harness = Harness::new(Arc::new(AllowAll {}));
++	let topic = H256::default();
++	let peer = PeerId::random();
++	harness.open(peer);
++
++	let messages = (0..2_500u32).map(|i| i.to_le_bytes().to_vec()).collect::<Vec<_>>();
++	for message in &messages {
++		harness.receive(peer, message.clone());
++	}
++	harness.run();
++	assert_eq!(harness.reports(peer), vec![GOSSIP_SUCCESS; messages.len()]);
++
++	assert_eq!(drain(&mut harness.engine.messages_for(topic)), messages);
++}
++
++#[test]
 +fn reader_receives_messages_of_interleaved_senders_in_order() {
 +	let mut harness = Harness::new(Arc::new(AllowAll {}));
 +	let topic = H256::default();
@@ -689,12 +822,17 @@ index 00000000000..2fce189bc94
 +
 +	let mut received = Vec::new();
 +	block_on(poll_fn(|cx| {
-+		while harness.num_taken() < total {
++		// Every poll takes at least one event while there are some, so this many polls suffice.
++		for _ in 0..total {
++			if harness.num_taken() >= total {
++				break;
++			}
 +			harness.poll(cx);
 +			received.extend(std::iter::from_fn(|| reader.try_recv().ok()));
 +		}
 +		Poll::Ready(())
 +	}));
++	assert_eq!(harness.num_taken(), total);
 +
 +	assert_eq!(received.len(), 3 * 1_000);
 +	for (tag, peer) in peers.iter().enumerate() {
@@ -785,7 +923,9 @@ index 00000000000..2fce189bc94
 +		let total = 1 + sent.len();
 +
 +		block_on(poll_fn(|cx| {
-+			loop {
++			// Every poll takes at least one event while there are some, so this many polls
++			// suffice.
++			for _ in 0..total {
 +				harness.poll(cx);
 +				for (_, rx, received) in rxs.iter_mut() {
 +					received.extend(drain(rx));
@@ -796,6 +936,7 @@ index 00000000000..2fce189bc94
 +			}
 +			Poll::Ready(())
 +		}));
++		assert_eq!(harness.num_taken(), total);
 +
 +		for (topic, _, received) in rxs {
 +			let expected = sent
@@ -824,7 +965,7 @@ new file mode 100644
 index 00000000000..d73f1f3679b
 --- /dev/null
 +++ b/substrate/client/network/src/protocol/notifications/service/bounded_tests_ote5mc.rs
-@@ -0,0 +1,1695 @@
+@@ -0,0 +1,1789 @@
 +// This file is part of Substrate.
 +
 +// Copyright (C) Parity Technologies (UK) Ltd.
@@ -2002,6 +2143,100 @@ index 00000000000..d73f1f3679b
 +}
 +
 +#[test]
++fn message_sink_handed_out_earlier_follows_a_replaced_sink() {
++	scenario("a protocol keeps a message sink of a peer whose sink is then replaced twice");
++	let mut h = Harness::new(limits(100, NO_LIMIT, 100, NO_LIMIT));
++	let peer = test_peer(40);
++	let mut first = h.open(peer, handshake(1, 0));
++	drain(&mut h.subscriber);
++	let handed_out = h.subscriber.message_sink(&peer.into()).expect("peer is connected; qed");
++	handed_out.send_sync_notification(vec![1]);
++	assert_eq!(first.sent(), vec![vec![1]]);
++
++	let mut second = h.replace_sink(peer);
++	drain(&mut h.subscriber);
++	it_should("route the message sink handed out earlier to the replacement sink (NS-5)");
++	handed_out.send_sync_notification(vec![2]);
++	assert_eq!(second.sent(), vec![vec![2]]);
++	assert!(first.sent().is_empty());
++
++	let mut third = h.replace_sink(peer);
++	drain(&mut h.subscriber);
++	it_should("keep following the sink as it is replaced again");
++	handed_out.send_sync_notification(vec![3]);
++	h.send_to(peer, vec![4]);
++	assert_eq!(third.sent(), vec![vec![3], vec![4]]);
++	assert!(second.sent().is_empty());
++	assert!(first.sent().is_empty());
++}
++
++#[test]
++fn clone_taken_during_churn_buffers_at_most_two_lifecycle_events() {
++	scenario("the source observed a peer's connection, which then closed and reopened unread");
++	let mut h = Harness::new(limits(100, NO_LIMIT, 100, NO_LIMIT));
++	let peer = test_peer(42);
++	let _original = h.open(peer, handshake(1, 0));
++	drain(&mut h.subscriber);
++	h.close(peer);
++	let mut latest = h.open(peer, handshake(1, 1));
++	h.data(peer, payload(1, 1, 0, 16));
++	let mut clone = NotificationService::clone(h.subscriber.as_mut()).expect("cloning works; qed");
++	let events = drain(&mut clone);
++	let lifecycle = lifecycle_of(&events, peer);
++
++	it_should("buffer at most two lifecycle events of the peer for the clone (NS-5, NS-9)");
++	assert!(lifecycle.len() <= 2, "{} lifecycle events buffered", lifecycle.len());
++
++	it_should("end the clone's view of the peer on the latest connection");
++	assert_eq!(lifecycle.last(), Some(&(1, handshake(1, 1))));
++	assert_eq!(lifecycle, vec![(2, Vec::new()), (1, handshake(1, 1))]);
++
++	it_should("let the clone send through the latest connection's sink");
++	clone.send_sync_notification(&peer.into(), vec![9]);
++	assert_eq!(latest.sent(), vec![vec![9]]);
++	assert!(clone.message_sink(&peer.into()).is_some());
++
++	it_should("leave the source with the same two lifecycle events");
++	let source = drain(&mut h.subscriber);
++	assert_eq!(lifecycle_of(&source, peer), lifecycle);
++}
++
++#[test]
++fn oldest_unobserved_connection_is_lost_first() {
++	scenario("a peer connects, sends, disconnects and does the same again while nobody reads");
++	let mut h = Harness::new(limits(100, NO_LIMIT, 100, NO_LIMIT));
++	let peer = test_peer(43);
++	let mut first = h.open(peer, handshake(1, 1));
++	h.data(peer, payload(1, 1, 0, 16));
++	h.close(peer);
++	let mut second = h.open(peer, handshake(1, 2));
++	h.data(peer, payload(1, 2, 0, 16));
++	h.close(peer);
++	let events = drain(&mut h.subscriber);
++
++	it_should("deliver the second connection only: its open, its notification and its close");
++	let summaries: Vec<_> =
++		events.iter().filter(|e| e.peer() == peer).map(Seen::summary).collect();
++	assert_eq!(
++		summaries,
++		vec![
++			(1, peer, handshake(1, 2)),
++			(3, peer, payload(1, 2, 0, 16)),
++			(2, peer, Vec::new()),
++		],
++	);
++
++	it_should("leave the peer disconnected, with nothing sent through any sink");
++	assert!(h.subscriber.message_sink(&peer.into()).is_none());
++	h.send_to(peer, vec![1]);
++	assert!(first.sent().is_empty());
++	assert!(second.sent().is_empty());
++
++	it_should("not count the notification of the lost connection as discarded");
++	assert_eq!(h.dropped(), 0);
++}
++
++#[test]
 +fn zero_limits_discard_every_notification_but_nothing_else() {
 +	scenario("a protocol buffers no notification at all while a peer is admitted and sends some");
 +	let mut h = Harness::new(limits(0, 0, 0, 0));
@@ -2550,7 +2785,7 @@ new file mode 100644
 index 00000000000..7cacc4194f6
 --- /dev/null
 +++ b/substrate/client/network/src/service/out_events/bounded_tests_ote5mc.rs
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,404 @@
 +// This file is part of Substrate.
 +
 +// Copyright (C) Parity Technologies (UK) Ltd.
@@ -2874,6 +3109,86 @@ index 00000000000..7cacc4194f6
 +		.collect();
 +	assert_eq!(delivered, vec!["dht-value-not-found".to_string(), "closed".to_string()]);
 +	assert_eq!(dropped(&registry, "bounded-lifecycle"), 5);
++}
++
++#[test]
++fn zero_capacity_discards_every_event_but_delivers_the_initial_ones() {
++	scenario("listeners with no capacity at all, one of which is given initial events");
++	let registry = Registry::new();
++	let mut channels = OutChannels::new(Some(&registry)).expect("fresh registry; qed");
++	let (plain_tx, mut plain) = channel("bounded-zero", 0);
++	let (initial_tx, mut initial) = channel("bounded-zero-initial", 0);
++	let ids = peers(10);
++	channels.push(plain_tx);
++	channels.push_with(initial_tx, (0..3).map(|index| numbered(&ids, index)));
++	for index in 3..8 {
++		channels.send(numbered(&ids, index));
++	}
++
++	it_should("count every event sent as discarded, for each listener, as it is sent");
++	assert_eq!(dropped(&registry, "bounded-zero"), 5);
++	assert_eq!(dropped(&registry, "bounded-zero-initial"), 5);
++
++	it_should("deliver nothing to the listener without initial events, and keep it open");
++	let (seen, ended) = drain(&mut plain, &ids);
++	assert!(seen.is_empty());
++	assert!(!ended);
++
++	it_should("deliver every initial event, and nothing else, to the other listener");
++	let (seen, ended) = drain(&mut initial, &ids);
++	assert!(!ended);
++	assert_eq!(seen, vec![0, 1, 2]);
++
++	it_should("keep discarding, as nothing can ever be pending below a capacity of zero");
++	channels.send(numbered(&ids, 8));
++	assert!(drain(&mut plain, &ids).0.is_empty());
++	assert!(drain(&mut initial, &ids).0.is_empty());
++	assert_eq!(dropped(&registry, "bounded-zero"), 6);
++	assert_eq!(dropped(&registry, "bounded-zero-initial"), 6);
++}
++
++#[test]
++fn initial_events_count_towards_the_capacity_for_later_events() {
++	scenario("a listener is given more initial events than its capacity and does not read them");
++	let registry = Registry::new();
++	let mut channels = OutChannels::new(Some(&registry)).expect("fresh registry; qed");
++	let (tx, mut rx) = channel("bounded-initial-full", 4);
++	let ids = peers(20);
++	channels.push_with(tx, (0..12).map(|index| numbered(&ids, index)));
++
++	it_should("discard and count an event sent while the initial events are all unread");
++	channels.send(numbered(&ids, 12));
++	assert_eq!(dropped(&registry, "bounded-initial-full"), 1);
++
++	it_should("keep discarding while as many events as the capacity are still unread");
++	// 8 events read: 4 initial events are left, which is the capacity.
++	let mut seen = Vec::new();
++	for _ in 0..8 {
++		seen.push(rx.next().now_or_never().flatten().expect("initial event is ready; qed"));
++	}
++	channels.send(numbered(&ids, 13));
++	assert_eq!(dropped(&registry, "bounded-initial-full"), 2);
++
++	it_should("deliver events again as soon as fewer events than the capacity are unread");
++	// One more event read: 3 initial events are left, one less than the capacity.
++	seen.push(rx.next().now_or_never().flatten().expect("initial event is ready; qed"));
++	channels.send(numbered(&ids, 14));
++	assert_eq!(dropped(&registry, "bounded-initial-full"), 2);
++
++	it_should("deliver the initial events in full, then the event that was not discarded");
++	let (rest, ended) = drain(&mut rx, &ids);
++	assert!(!ended);
++	assert_eq!(rest, vec![9, 10, 11, 14]);
++	let read_first: Vec<usize> = seen
++		.iter()
++		.map(|event| match event {
++			Event::PeersDiscovered(found) => {
++				ids.iter().position(|p| found.first() == Some(p)).unwrap_or(usize::MAX)
++			},
++			_ => usize::MAX,
++		})
++		.collect();
++	assert_eq!(read_first, (0..9).collect::<Vec<_>>());
 +}
 diff --git a/test.sh b/test.sh
 new file mode 100755
