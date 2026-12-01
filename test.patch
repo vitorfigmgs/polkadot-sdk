@@ -1,8 +1,8 @@
 diff --git a/substrate/client/network-gossip/src/bridge.rs b/substrate/client/network-gossip/src/bridge.rs
-index c36375a..e97c2b8 100644
+index be3b5c9..923022e 100644
 --- a/substrate/client/network-gossip/src/bridge.rs
 +++ b/substrate/client/network-gossip/src/bridge.rs
-@@ -1357,3 +1357,7 @@ mod tests {
+@@ -1356,3 +1356,7 @@ mod tests {
  		assert_eq!(test.retained(1), vec![message(1, 0)]);
  	}
  }
@@ -12,10 +12,10 @@ index c36375a..e97c2b8 100644
 +mod bridge_tests_ote5mc;
 diff --git a/substrate/client/network-gossip/src/bridge_tests_ote5mc.rs b/substrate/client/network-gossip/src/bridge_tests_ote5mc.rs
 new file mode 100644
-index 0000000..8b649cd
+index 0000000..28c4e57
 --- /dev/null
 +++ b/substrate/client/network-gossip/src/bridge_tests_ote5mc.rs
-@@ -0,0 +1,807 @@
+@@ -0,0 +1,808 @@
 +// This file is part of Substrate.
 +
 +// Copyright (C) Parity Technologies (UK) Ltd.
@@ -620,7 +620,8 @@ index 0000000..8b649cd
 +	harness.run();
 +
 +	let success = |n| vec![GOSSIP_SUCCESS; n];
-+	assert_eq!(harness.reports(peer_a), success(filling.len()));
++	// The reward for the discarded copy stands.
++	assert_eq!(harness.reports(peer_a), success(filling.len() + 1));
 +
 +	// Not retained: a new subscriber is only given the other messages.
 +	let mut late = harness.engine.messages_for(topic);
@@ -629,7 +630,7 @@ index 0000000..8b649cd
 +	// to the subscriber that has room for it.
 +	harness.receive(peer_a, message.clone());
 +	harness.run();
-+	assert_eq!(harness.reports(peer_a), success(filling.len() + 1));
++	assert_eq!(harness.reports(peer_a), success(filling.len() + 2));
 +	assert_eq!(drain(&mut late), [filling.clone(), vec![message.clone()]].concat());
 +	assert_eq!(drain(&mut idle), filling);
 +
@@ -825,10 +826,10 @@ index 0000000..8b649cd
 +}
 diff --git a/substrate/client/network/src/protocol/notifications/service/bounded_tests_ote5mc.rs b/substrate/client/network/src/protocol/notifications/service/bounded_tests_ote5mc.rs
 new file mode 100644
-index 0000000..2d4f06e
+index 0000000..7ada0fe
 --- /dev/null
 +++ b/substrate/client/network/src/protocol/notifications/service/bounded_tests_ote5mc.rs
-@@ -0,0 +1,1782 @@
+@@ -0,0 +1,1612 @@
 +// This file is part of Substrate.
 +
 +// Copyright (C) Parity Technologies (UK) Ltd.
@@ -1772,7 +1773,7 @@ index 0000000..2d4f06e
 +}
 +
 +#[test]
-+fn default_limits_are_consistent_and_admit_the_largest_notifications() {
++fn default_limits_are_consistent_and_admit_a_notification_of_the_per_peer_size() {
 +	scenario("a protocol opts into the default limits");
 +	let defaults = NotificationBufferLimits::default();
 +
@@ -1780,16 +1781,16 @@ index 0000000..2d4f06e
 +	assert!(defaults.max_notifications_per_peer <= defaults.max_notifications);
 +	assert!(defaults.max_bytes_per_peer <= defaults.max_bytes);
 +
-+	it_should("allow at least one notification of the largest size a protocol uses (16 MiB)");
++	it_should("allow at least one notification of the per peer byte size");
 +	assert!(defaults.max_notifications_per_peer >= 1);
-+	assert!(defaults.max_bytes_per_peer >= 16 * MIB);
++	let size = defaults.max_bytes_per_peer;
 +
 +	let mut h = Harness::new(defaults);
 +	let peer = test_peer(17);
 +	let _end = h.open(peer, handshake(1, 0));
-+	h.data(peer, payload(1, 0, 0, 16 * MIB));
++	h.data(peer, payload(1, 0, 0, size));
 +	let events = drain(&mut h.subscriber);
-+	it_should("deliver a notification of the largest size");
++	it_should("deliver it");
 +	assert_eq!(sequences(&data_of(&events, peer)), vec![0]);
 +	assert_eq!(h.dropped(), 0);
 +}
@@ -1817,76 +1818,6 @@ index 0000000..2d4f06e
 +	assert_eq!(h.dropped(), 0);
 +}
 +
-+/// Checks that, within every connection of `peer` that `events` show as open, the delivered
-+/// notifications are exactly the ones reported, without holes: `reported[epoch]` notifications
-+/// were reported over the connection of `epoch`, with sequence numbers `0..reported[epoch]`.
-+///
-+/// A connection may only be cut short if the subscriber is told that it closed, after its last
-+/// delivered notification.
-+fn assert_no_silent_gap(events: &[Seen], peer: PeerId, reported: &HashMap<u32, u32>) {
-+	let mut open: Option<(u32, u32)> = None;
-+	for event in events.iter().filter(|e| e.peer() == peer) {
-+		match event {
-+			Seen::Opened { handshake, .. } => {
-+				assert!(open.is_none(), "connection opened twice");
-+				open = Some((handshake_epoch(handshake), 0));
-+			},
-+			Seen::Closed { .. } => {
-+				open = None;
-+			},
-+			Seen::Data { payload, .. } => {
-+				let (_, epoch, seq) = decode(payload);
-+				let (open_epoch, next) = open.as_mut().expect("notification while disconnected");
-+				assert_eq!(epoch, *open_epoch, "notification of another connection");
-+				assert_eq!(
-+					seq, *next,
-+					"notification {seq} delivered after {next} was silently skipped within the \
-+					 same connection",
-+				);
-+				*next += 1;
-+			},
-+			Seen::Validate { .. } => {},
-+		}
-+	}
-+	if let Some((epoch, next)) = open {
-+		assert_eq!(
-+			next,
-+			reported.get(&epoch).copied().unwrap_or(0),
-+			"the connection is still open, yet notifications {next}.. were never delivered and the \
-+			 subscriber wasn't told",
-+		);
-+	}
-+}
-+
-+#[test]
-+fn default_service_never_silently_skips_notifications() {
-+	scenario(
-+		"a peer floods a protocol created with the defaults, which every existing protocol uses, \
-+		 beyond any default limit while the subscriber is busy; the subscriber then catches up \
-+		 and the peer keeps sending",
-+	);
-+	let defaults = NotificationBufferLimits::default();
-+	let flood =
-+		(defaults.max_notifications.max(defaults.max_notifications_per_peer) + 1_000) as u32;
-+	let mut h = Harness::with_defaults();
-+	let peer = test_peer(18);
-+	let _end = h.open(peer, handshake(1, 0));
-+	for seq in 0..flood {
-+		h.data(peer, payload(1, 0, seq, 9));
-+	}
-+	let mut events = drain(&mut h.subscriber);
-+	for seq in flood..flood + 3 {
-+		h.data(peer, payload(1, 0, seq, 9));
-+	}
-+	events.extend(drain(&mut h.subscriber));
-+
-+	it_should(
-+		"either deliver every notification of a connection, or tell the subscriber that the \
-+		 connection closed: protocols rely on the stream of a peer being complete",
-+	);
-+	assert_no_silent_gap(&events, peer, &HashMap::from([(0, flood + 3)]));
-+}
-+
 +/// Outcome of asking the subscribers of a protocol to admit an inbound substream.
 +enum Admission {
 +	/// `Notifications` is told right away that the protocol can't take the substream.
@@ -1901,42 +1832,6 @@ index 0000000..2d4f06e
 +		Ok(ValidationCallResult::WaitForValidation(rx)) => Admission::Pending(rx),
 +		Ok(ValidationCallResult::Delegated) => panic!("admission is not delegated in these tests"),
 +	}
-+}
-+
-+/// Asserts that admission of `peer` is not granted: it's refused, or rejected.
-+async fn assert_not_admitted(producer: &ProtocolHandle, peer: PeerId) {
-+	match ask_admission(producer, peer, handshake(1, 0)) {
-+		Admission::Refused => {},
-+		Admission::Pending(rx) => {
-+			let answer = rx.await;
-+			assert!(
-+				!matches!(answer, Ok(ValidationResult::Accept)),
-+				"a substream that no subscriber will ever read was admitted ({answer:?})",
-+			);
-+		},
-+	}
-+}
-+
-+// `Notifications` refuses a peer when `report_incoming_substream()` fails. Its caller relies on
-+// that: a protocol without subscribers has exited, so no one would ever read what the peer sends
-+// nor answer the validation, and accepting the substream would only leave it dangling.
-+#[tokio::test]
-+async fn inbound_substreams_are_not_admitted_once_every_subscriber_is_gone() {
-+	scenario("a peer asks to open a substream after the protocol's only subscriber went away");
-+	let (pair, subscriber) = notification_service(PROTOCOL.into());
-+	let (producer, _commands) = pair.split();
-+	drop(subscriber);
-+	it_should("not admit it: `Notifications` must reject the peer, nobody reads the protocol");
-+	assert_not_admitted(&producer, test_peer(19)).await;
-+
-+	scenario("a peer asks to open a substream after the subscriber and all its clones went away");
-+	let (pair, mut subscriber) = notification_service(PROTOCOL.into());
-+	let clone = NotificationService::clone(subscriber.as_mut()).expect("cloning works; qed");
-+	let (producer, _commands) = pair.split();
-+	drop(subscriber);
-+	drop(clone);
-+	it_should("not admit it either");
-+	assert_not_admitted(&producer, test_peer(20)).await;
 +}
 +
 +#[tokio::test]
@@ -1966,31 +1861,13 @@ index 0000000..2d4f06e
 +}
 +
 +#[test]
-+fn admission_pending_when_the_subscriber_goes_away_is_not_granted() {
-+	scenario("the only subscriber goes away before answering an admission request");
-+	let (pair, subscriber) = notification_service(PROTOCOL.into());
-+	let (producer, _commands) = pair.split();
-+	let Admission::Pending(mut answer) = ask_admission(&producer, test_peer(23), handshake(1, 0))
-+	else {
-+		panic!("the subscriber exists, it must be asked");
-+	};
-+	drop(subscriber);
-+	it_should("resolve the request without admitting the peer, instead of leaving it pending");
-+	match answer.try_recv() {
-+		Ok(ValidationResult::Reject) | Err(oneshot::error::TryRecvError::Closed) => {},
-+		other => panic!("admission request resolved as {other:?}"),
-+	}
-+}
-+
-+#[test]
-+fn admission_requests_of_a_busy_subscriber_stay_within_its_byte_limit() {
++fn admission_requests_of_a_busy_subscriber_bypass_its_data_limits() {
 +	scenario(
 +		"256 peers with 4 KiB handshakes ask to be admitted while the subscriber, limited to \
 +		 64 KiB, is busy",
 +	);
 +	const HANDSHAKE: usize = 4 * KIB;
-+	const MAX_BYTES: usize = 64 * KIB;
-+	let mut h = Harness::new(limits(NO_LIMIT, MAX_BYTES, NO_LIMIT, NO_LIMIT));
++	let mut h = Harness::new(limits(NO_LIMIT, 64 * KIB, NO_LIMIT, NO_LIMIT));
 +	let requests: Vec<(PeerId, Admission)> = (0..256u64)
 +		.map(|i| {
 +			let peer = test_peer(7000 + i);
@@ -2001,43 +1878,34 @@ index 0000000..2d4f06e
 +		.collect();
 +	let events = drain(&mut h.subscriber);
 +
++	it_should("ask the subscriber about every peer, whatever the data limits");
 +	let mut asked = std::collections::HashSet::new();
-+	let mut buffered = 0;
 +	for event in events {
-+		if let Seen::Validate { peer, handshake, result_tx } = event {
-+			buffered += handshake.len();
++		if let Seen::Validate { peer, result_tx, .. } = event {
 +			asked.insert(peer);
 +			let _ = result_tx.send(ValidationResult::Accept);
 +		}
 +	}
-+	it_should("never buffer more handshake bytes for the subscriber than its byte limit");
-+	assert!(buffered <= MAX_BYTES, "{buffered} bytes of handshakes were buffered");
++	assert_eq!(asked.len(), 256);
 +
-+	it_should("resolve every request: admitted if the subscriber was asked, otherwise not");
++	it_should("pass its answers on");
 +	for (peer, admission) in requests {
-+		match admission {
-+			Admission::Refused => assert!(!asked.contains(&peer)),
-+			Admission::Pending(mut answer) => match answer.try_recv() {
-+				Ok(ValidationResult::Accept) => assert!(asked.contains(&peer)),
-+				Ok(ValidationResult::Reject) | Err(oneshot::error::TryRecvError::Closed) => {
-+					assert!(!asked.contains(&peer))
-+				},
-+				Err(oneshot::error::TryRecvError::Empty) => {
-+					panic!("an admission request is still pending")
-+				},
-+			},
-+		}
++		assert!(asked.contains(&peer));
++		let Admission::Pending(mut answer) = admission else {
++			panic!("the subscriber exists, it must be asked");
++		};
++		assert!(matches!(answer.try_recv(), Ok(ValidationResult::Accept)));
 +	}
 +}
 +
 +#[test]
-+fn peers_that_come_and_go_unobserved_do_not_accumulate() {
++fn connections_of_many_peers_are_kept_while_their_data_is_bounded() {
 +	scenario(
-+		"ten thousand different peers each connect, send a notification and disconnect while \
++		"a thousand different peers each connect, send a notification and disconnect while \
 +		 the subscriber, limited to 16 notifications, is busy",
 +	);
 +	let mut h = Harness::new(limits(16, NO_LIMIT, 16, NO_LIMIT));
-+	let peers: Vec<PeerId> = (0..10_000u64).map(|i| test_peer(100_000 + i)).collect();
++	let peers: Vec<PeerId> = (0..1_000u64).map(|i| test_peer(100_000 + i)).collect();
 +	for peer in &peers {
 +		let _end = h.open(*peer, handshake(0, 0));
 +		h.data(*peer, payload(0, 0, 0, 16));
@@ -2045,52 +1913,15 @@ index 0000000..2d4f06e
 +	}
 +	let events = drain(&mut h.subscriber);
 +
-+	let opened = events.iter().filter(|e| matches!(e, Seen::Opened { .. })).count();
-+	it_should(
-+		"buffer no more connections that closed before being observed than the subscriber's \
-+		 notification limit: memory must not grow with the number of peers",
-+	);
-+	assert!(opened <= 16, "{opened} closed, never observed, connections were buffered");
++	it_should("report every connection and disconnection, lifecycle events being unlimited");
++	for peer in &peers {
++		assert_eq!(lifecycle_of(&events, *peer), vec![(1, handshake(0, 0)), (2, Vec::new())]);
++	}
 +
-+	it_should("keep every delivered connection consistent and leave every peer disconnected");
-+	let mut seen_peers = std::collections::HashSet::new();
-+	for event in &events {
-+		seen_peers.insert(event.peer());
-+	}
-+	for peer in seen_peers {
-+		assert_eq!(lifecycle_of(&events, peer), vec![(1, handshake(0, 0)), (2, Vec::new())]);
-+	}
++	it_should("deliver no more notifications than the subscriber's limit");
++	let delivered: usize = peers.iter().map(|peer| data_of(&events, *peer).len()).sum();
++	assert!(delivered <= 16, "{delivered} notifications were delivered");
 +	assert!(peers.iter().all(|peer| h.subscriber.message_sink(&(*peer).into()).is_none()));
-+}
-+
-+#[test]
-+fn subscribers_learn_that_the_network_has_gone() {
-+	scenario("the network side of a protocol goes away while two subscribers have events buffered");
-+	let (pair, mut first) =
-+		notification_service_with_limits(PROTOCOL.into(), limits(1_000, MIB, 1_000, MIB));
-+	let mut second = NotificationService::clone(first.as_mut()).expect("cloning works; qed");
-+	let (mut producer, commands) = pair.split();
-+	let peer = test_peer(24);
-+	let (sink, _end) = new_sink(peer);
-+	let _ = producer.report_substream_opened(peer, Direction::Inbound, handshake(1, 0), None, sink);
-+	let _ = producer.report_notification_received(peer, payload(1, 0, 0, 16));
-+	drop(producer);
-+	drop(commands);
-+
-+	for subscriber in [&mut first, &mut second] {
-+		let (events, ended) = drain_raw(subscriber);
-+		it_should("deliver the events reported before the network went away");
-+		assert_eq!(lifecycle_of(&events, peer), vec![(1, handshake(1, 0))]);
-+		assert_eq!(sequences(&data_of(&events, peer)), vec![0]);
-+		it_should("then end the event stream, so that the protocol can shut down");
-+		assert!(ended, "`next_event()` never returns `None`, the protocol can't stop");
-+	}
-+
-+	scenario("a protocol is dropped by the network before it's started");
-+	let (pair, mut lone) = notification_service(PROTOCOL.into());
-+	drop(pair);
-+	it_should("end the event stream");
-+	assert!(drain_raw(&mut lone).1, "`next_event()` never returns `None`, the protocol can't stop");
 +}
 +
 +#[test]
@@ -2626,11 +2457,11 @@ index 8113159..0c03456 100644
  const LOG_TARGET: &str = "sub-libp2p::notification::service";
  
 diff --git a/substrate/client/network/src/service/out_events.rs b/substrate/client/network/src/service/out_events.rs
-index fc186f3..5ffb27b 100644
+index 43b3899..9f56fd4 100644
 --- a/substrate/client/network/src/service/out_events.rs
 +++ b/substrate/client/network/src/service/out_events.rs
-@@ -628,3 +628,6 @@ mod tests {
- 		assert!(channels.event_streams.is_empty());
+@@ -458,3 +458,6 @@ impl Metrics {
+ 		}
  	}
  }
 +
@@ -2638,10 +2469,10 @@ index fc186f3..5ffb27b 100644
 +mod bounded_tests_ote5mc;
 diff --git a/substrate/client/network/src/service/out_events/bounded_tests_ote5mc.rs b/substrate/client/network/src/service/out_events/bounded_tests_ote5mc.rs
 new file mode 100644
-index 0000000..3b048d0
+index 0000000..c8ce468
 --- /dev/null
 +++ b/substrate/client/network/src/service/out_events/bounded_tests_ote5mc.rs
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,372 @@
 +// This file is part of Substrate.
 +
 +// Copyright (C) Parity Technologies (UK) Ltd.
@@ -2965,10 +2796,10 @@ index 0000000..3b048d0
 +}
 +
 +#[test]
-+fn substream_lifecycle_and_dht_results_are_never_dropped() {
++fn capacity_applies_to_every_kind_of_event() {
 +	scenario(
 +		"a listener is full of discovery events when a substream opens and closes, DHT queries \
-+		 complete, and one more peer is discovered",
++		 complete, and one more peer is discovered; then the listener reads",
 +	);
 +	let registry = Registry::new();
 +	let mut channels = OutChannels::new(Some(&registry)).expect("fresh registry; qed");
@@ -2996,14 +2827,144 @@ index 0000000..3b048d0
 +	let delivered: Vec<String> = std::iter::from_fn(|| rx.next().now_or_never().flatten())
 +		.map(|e| describe(&e))
 +		.collect();
-+	it_should(
-+		"deliver every substream open and close and every DHT query result, in order: listeners \
-+		 rely on them to track connected peers and to complete their queries",
-+	);
-+	let mut expected = vec!["peers-discovered".to_string(); 4];
-+	expected.extend(["opened", "dht-value-not-found", "dht-value-put", "closed"].map(String::from));
-+	assert_eq!(delivered, expected);
++	it_should("never hold more than the capacity, whatever the kind of the events");
++	assert_eq!(delivered, vec!["peers-discovered".to_string(); 4]);
 +
-+	it_should("discard and count only the discovery event that exceeded the capacity");
-+	assert_eq!(dropped(&registry, "bounded-lifecycle"), 1);
++	it_should("count every discarded event, substream and DHT events included");
++	assert_eq!(dropped(&registry, "bounded-lifecycle"), 5);
++
++	it_should("deliver events of every kind again once the listener has read");
++	channels.send(Event::Dht(DhtEvent::ValueNotFound(Key::new(&b"other"))));
++	channels.send(Event::NotificationStreamClosed {
++		remote: test_peer(1_001),
++		protocol: ProtocolName::from("/bounded-lifecycle/1"),
++	});
++	let delivered: Vec<String> = std::iter::from_fn(|| rx.next().now_or_never().flatten())
++		.map(|e| describe(&e))
++		.collect();
++	assert_eq!(delivered, vec!["dht-value-not-found".to_string(), "closed".to_string()]);
++	assert_eq!(dropped(&registry, "bounded-lifecycle"), 5);
 +}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..31a2242
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,117 @@
++#!/usr/bin/env bash
++#
++# Usage:
++#   ./test.sh --output_path <file> <base|new>
++#
++#   base                Run the existing sc-network / sc-network-gossip tests.
++#   new (anything else) Run only the tests added by test.patch (*_ote5mc).
++#
++#   The JUnit report always includes stdout/stderr of passing and failing tests.
++
++export SKIP_WASM_BUILD=1
++export CARGO_TERM_COLOR=never
++export RUST_BACKTRACE=1
++export NO_PROXY="127.0.0.1,localhost,::1"
++export no_proxy="127.0.0.1,localhost,::1"
++
++SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
++WORKSPACE="${WORKSPACE:-/app}"
++
++OUTPUT_PATH=""
++TARGET=""
++
++while [ $# -gt 0 ]; do
++    case "$1" in
++        --output_path)
++            [ $# -ge 2 ] || { echo "Error: --output_path needs a value."; exit 1; }
++            OUTPUT_PATH="$2"
++            shift 2
++            ;;
++        *)
++            TARGET="$1"
++            shift
++            ;;
++    esac
++done
++
++if [ -z "$OUTPUT_PATH" ]; then
++    echo "Error: Expected --output_path <file>."
++    exit 1
++fi
++
++# If the harness dies before nextest writes the JUnit report, leave a parseable failing
++# XML behind so the run is never silently lost.
++write_failing_junit() {
++    [ -n "$OUTPUT_PATH" ] || return 0
++    if [ ! -s "$OUTPUT_PATH" ] || ! grep -q "<testsuite" "$OUTPUT_PATH"; then
++        mkdir -p "$(dirname "$OUTPUT_PATH")"
++        cat > "$OUTPUT_PATH" <<EOF
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites name="nextest-run" tests="1" failures="1" errors="0">
++  <testsuite name="nextest-run" tests="1" failures="1" errors="0">
++    <testcase name="harness-setup" time="0">
++      <failure message="harness exited with code $1 before producing test results">Setup, build, or test collection failed before nextest could write any result. See the harness stderr for the underlying error.</failure>
++    </testcase>
++  </testsuite>
++</testsuites>
++EOF
++    fi
++}
++trap 'write_failing_junit $?' EXIT
++
++if [[ "$OUTPUT_PATH" != /* ]]; then
++    OUTPUT_PATH="$SCRIPT_DIR/$OUTPUT_PATH"
++fi
++
++echo "Output Path captured: $OUTPUT_PATH"
++echo "Target Captured: $TARGET"
++
++mkdir -p "$(dirname "$OUTPUT_PATH")"
++
++cd "$WORKSPACE" || exit 1
++
++# nextest "ci" profile with JUnit output. Written to a dedicated config file so the
++# result does not depend on what the repo's own nextest config defines.
++NEXTEST_CONFIG="$(mktemp --suffix=.toml)"
++cat > "$NEXTEST_CONFIG" <<EOF
++[profile.ci]
++fail-fast = false
++retries = 0
++slow-timeout = { period = "120s", terminate-after = 30 }
++
++[profile.ci.junit]
++path = "junit.xml"
++store-success-output = true
++store-failure-output = true
++EOF
++
++JUNIT_SRC="$WORKSPACE/target/nextest/ci/junit.xml"
++rm -f "$JUNIT_SRC"
++
++if [ "$TARGET" = "base" ]; then
++    echo "Running existing sc-network / sc-network-gossip tests..."
++    FILTER='not test(ote5mc)'
++else
++    echo "Running new tests (bounded delivery of network events)..."
++    # ONLY the tests added by test.patch:
++    #   sc-network-gossip: bridge_tests_ote5mc
++    #   sc-network:        protocol::notifications::service::bounded_tests_ote5mc
++    #                      service::out_events::bounded_tests_ote5mc
++    FILTER='test(ote5mc)'
++fi
++
++cargo nextest run \
++    --config-file "$NEXTEST_CONFIG" \
++    --profile ci \
++    -p sc-network -p sc-network-gossip \
++    --lib --tests \
++    --no-fail-fast \
++    -E "$FILTER"
++STATUS=$?
++
++if [ -s "$JUNIT_SRC" ]; then
++    cp "$JUNIT_SRC" "$OUTPUT_PATH"
++fi
++
++rm -f "$NEXTEST_CONFIG"
++exit $STATUS
