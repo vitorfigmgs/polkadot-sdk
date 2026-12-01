@@ -23,10 +23,10 @@ Scope: the libp2p notification service, the network event broadcast channels (sc
 ### Requirements
 
 - **NS-1** For each subscriber, buffered data events never exceed max_notifications in number or max_bytes in payload, and for each peer never exceed max_notifications_per_peer in number or max_bytes_per_peer in payload.
-- **NS-2** When buffering a newly reported data event would break NS-1, that event is discarded as it is reported; buffered events are kept. No other data event is discarded, except those reported during a connection the subscriber never observes. After a burst of equally sized notifications with no reads, exactly as many are returned as the tightest limit allows. Events reported after the subscriber read are buffered again.
+- **NS-2** When buffering a newly reported data event would break NS-1, that event is discarded as it is reported; buffered events are kept. No other data event is discarded, except with its connection under NS-5. After a burst of equally sized notifications with no reads, exactly as many are returned as the tightest limit allows. Events reported after the subscriber read are buffered again.
 - **NS-3** Lifecycle events, including admission requests and their answers, are never discarded because of data limits and do not count towards them.
 - **NS-4** Per peer, a subscriber observes opens and closes alternately starting with an open. Data is returned only between the open and the close of the connection it was reported in, and in reported order.
-- **NS-5** However often a peer reconnects while the subscriber does not read, at most two opens and closes of that peer are buffered. Once the subscriber has read everything, its view of the peer (connected or not, handshake, sink used for sending) matches the latest reported state.
+- **NS-5** However often a peer reconnects while the subscriber does not read, at most two opens and closes of that peer are buffered; when that leaves no room for every connection, as few connections as the bound allows are lost, oldest first. Once the subscriber has read everything, its view of the peer (connected or not, handshake, sink used for sending) matches the latest reported state.
 - **NS-6** Subscribers are limited independently. Dropping one stops delivery to it only.
 - **NS-7** Each data event discarded under NS-1 increments the dropped counter by exactly one when it is discarded. Data of connections the subscriber never observes is not counted.
 - **NS-8** NotificationBufferLimits::default() satisfies: max_notifications in [1 024, 100 000]; max_bytes in [1 MiB, 64 MiB]; max_notifications_per_peer in [256, max_notifications]; max_bytes_per_peer in [256 KiB, max_bytes].
@@ -41,7 +41,7 @@ Scope: the libp2p notification service, the network event broadcast channels (sc
 
 ### Requirements
 
-- **OE-1** Undelivered events of a receiver never exceed capacity. An event is discarded for a receiver only if it would. Events are yielded in send order, and a receiver that reads again receives later events.
+- **OE-1** Undelivered events of a receiver never exceed capacity, except the initial events of push_with, which are all yielded (OE-3). Those initial events count towards capacity for events sent afterwards. An event is discarded for a receiver only if it would. Events are yielded in send order, and a receiver that reads again receives later events.
 - **OE-2** Receivers are limited independently; a dropped receiver affects no other.
 - **OE-3** push_with registers the receiver and yields all initial events, in order and before later events, however many there are.
 - **OE-4** Every discarded event increments the dropped counter of its channel by one, when it is discarded.
