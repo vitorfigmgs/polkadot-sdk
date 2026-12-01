@@ -1,9 +1,9 @@
 diff --git a/substrate/client/network-gossip/src/bridge.rs b/substrate/client/network-gossip/src/bridge.rs
-index be3b5c9..923022e 100644
+index 98e7d72..028c57f 100644
 --- a/substrate/client/network-gossip/src/bridge.rs
 +++ b/substrate/client/network-gossip/src/bridge.rs
-@@ -1356,3 +1356,7 @@ mod tests {
- 		assert_eq!(test.retained(1), vec![message(1, 0)]);
+@@ -996,3 +996,7 @@ mod tests {
+ 		QuickCheck::new().quickcheck(prop as fn(_, _))
  	}
  }
 +

@@ -2,7 +2,7 @@
 
 Inbound network events must not accumulate without bound when a consumer, notably sc_network_gossip::GossipEngine, is slower than the network.
 
-Scope: the libp2p notification service, the network event broadcast channels (sc_network::service::out_events) and GossipEngine. The litep2p backend and the sync event streams are out of scope. Behaviour not described here is unchanged, including every public signature not listed under **Contracts**. Existing tests that contradict these requirements are to be updated.
+Scope: the libp2p notification service, the network event broadcast channels (sc_network::service::out_events) and GossipEngine. The litep2p backend and the sync event streams are out of scope. Behaviour not described here is unchanged, including every public signature not listed under **Contracts**.
 
 ## Terms
 
