@@ -8,7 +8,6 @@
 #
 #   The JUnit report always includes stdout/stderr of passing and failing tests.
 
-export SKIP_WASM_BUILD=1
 export CARGO_TERM_COLOR=never
 export RUST_BACKTRACE=1
 export NO_PROXY="127.0.0.1,localhost,::1"
@@ -91,6 +90,12 @@ rm -f "$JUNIT_SRC"
 if [ "$TARGET" = "base" ]; then
     echo "Running existing sc-network / sc-network-gossip tests..."
     FILTER='not test(ote5mc)'
+    # These tests bind the IPv6 loopback address (::1). Without it they fail for reasons
+    # unrelated to the code, so they are left out only when ::1 is not configured.
+    if ! grep -q '^00000000000000000000000000000001 ' /proc/net/if_inet6 2>/dev/null; then
+        echo "IPv6 loopback (::1) is not configured: excluding tests that bind it."
+        FILTER="$FILTER and not (test(conformance) | test(litep2p_discovery_works))"
+    fi
 else
     echo "Running new tests (bounded delivery of network events)..."
     # ONLY the tests added by test.patch:
