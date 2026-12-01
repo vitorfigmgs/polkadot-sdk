@@ -1,5 +1,5 @@
 diff --git a/substrate/client/network-gossip/src/bridge.rs b/substrate/client/network-gossip/src/bridge.rs
-index de1c443..98e7d72 100644
+index de1c443d934..c36375a4c36 100644
 --- a/substrate/client/network-gossip/src/bridge.rs
 +++ b/substrate/client/network-gossip/src/bridge.rs
 @@ -17,7 +17,9 @@
@@ -13,7 +13,14 @@ index de1c443..98e7d72 100644
  	Network, Syncing, Validator,
  };
  
-@@ -43,8 +45,41 @@ use std::{
+@@ -37,14 +39,30 @@ use prometheus_endpoint::Registry;
+ use sc_network_types::PeerId;
+ use sp_runtime::traits::Block as BlockT;
+ use std::{
+-	collections::{HashMap, VecDeque},
++	collections::HashMap,
+ 	pin::Pin,
+ 	sync::Arc,
  	task::{Context, Poll},
  };
  
@@ -28,23 +35,6 @@ index de1c443..98e7d72 100644
 +/// poll never has a message discarded.
 +const SUBSCRIBER_BUFFER_SIZE: usize = MAX_INBOUND_EVENTS_PER_POLL;
 +
-+/// Messages a subscriber hasn't room for in its channel, kept by the engine until it has.
-+///
-+/// The channels of subscribers created with [`GossipEngine::messages_for`] are sized to hold every
-+/// unread message the subscriber is allowed, so their backlog never takes any. The backlog is there
-+/// for channels that are smaller than that.
-+struct Backlog {
-+	queue: VecDeque<TopicNotification>,
-+	/// Maximum number of messages in `queue`.
-+	capacity: usize,
-+}
-+
-+impl Default for Backlog {
-+	fn default() -> Self {
-+		Self { queue: VecDeque::new(), capacity: SUBSCRIBER_BUFFER_SIZE }
-+	}
-+}
-+
  /// Wraps around an implementation of the [`Network`] trait and provides gossiping capabilities on
  /// top of it.
 +///
@@ -55,14 +45,12 @@ index de1c443..98e7d72 100644
  pub struct GossipEngine<B: BlockT> {
  	state_machine: ConsensusGossip<B>,
  	network: Box<dyn Network<B> + Send>,
-@@ -58,26 +93,12 @@ pub struct GossipEngine<B: BlockT> {
+@@ -58,26 +76,10 @@ pub struct GossipEngine<B: BlockT> {
  	notification_service: Box<dyn NotificationService>,
  	/// Outgoing events to the consumer.
  	message_sinks: HashMap<B::Hash, Vec<Sender<TopicNotification>>>,
 -	/// Buffered messages (see [`ForwardingState`]).
 -	forwarding_state: ForwardingState<B>,
-+	/// Backlog of each sink of `message_sinks`, by index. Missing ones are the default.
-+	backlogs: HashMap<B::Hash, Vec<Backlog>>,
  
  	is_terminated: bool,
  }
@@ -84,16 +72,15 @@ index de1c443..98e7d72 100644
  impl<B: BlockT> Unpin for GossipEngine<B> {}
  
  impl<B: BlockT> GossipEngine<B> {
-@@ -108,7 +129,7 @@ impl<B: BlockT> GossipEngine<B> {
+@@ -108,7 +110,6 @@ impl<B: BlockT> GossipEngine<B> {
  
  			sync_event_stream,
  			message_sinks: HashMap::new(),
 -			forwarding_state: ForwardingState::Idle,
-+			backlogs: HashMap::new(),
  
  			is_terminated: false,
  		}
-@@ -139,21 +160,27 @@ impl<B: BlockT> GossipEngine<B> {
+@@ -139,14 +140,15 @@ impl<B: BlockT> GossipEngine<B> {
  	}
  
  	/// Get data of valid, incoming messages for a topic (but might have expired meanwhile).
@@ -115,20 +102,7 @@ index de1c443..98e7d72 100644
  
  		for notification in past_messages {
  			tx.try_send(notification)
- 				.expect("receiver known to be live, and buffer size known to suffice; qed");
- 		}
- 
--		self.message_sinks.entry(topic).or_default().push(tx);
-+		let sinks = self.message_sinks.entry(topic).or_default();
-+		let backlogs = self.backlogs.entry(topic).or_default();
-+		backlogs.resize_with(sinks.len(), Backlog::default);
-+		sinks.push(tx);
-+		// The channel has room for all the unread messages the subscriber is allowed.
-+		backlogs.push(Backlog { queue: VecDeque::new(), capacity: 0 });
- 
- 		rx
- 	}
-@@ -190,6 +217,163 @@ impl<B: BlockT> GossipEngine<B> {
+@@ -190,6 +192,95 @@ impl<B: BlockT> GossipEngine<B> {
  	pub fn take_notification_service(self) -> Box<dyn NotificationService> {
  		self.notification_service
  	}
@@ -186,44 +160,22 @@ index de1c443..98e7d72 100644
 +	fn forward(&mut self, message: IncomingMessage<B>) {
 +		let topic = message.topic;
 +		let Some(sinks) = self.message_sinks.get_mut(&topic) else { return };
-+		let backlogs = self.backlogs.entry(topic).or_default();
-+		backlogs.resize_with(sinks.len(), Backlog::default);
 +
 +		let (mut delivered, mut discarded) = (0usize, 0usize);
-+		let mut closed = Vec::new();
-+		for (index, (sink, backlog)) in sinks.iter_mut().zip(backlogs.iter_mut()).enumerate() {
-+			let mut notification = message.notification.clone();
-+
-+			// Messages are delivered in order: none goes past those waiting for room.
-+			if backlog.queue.is_empty() {
-+				match sink.try_send(notification) {
-+					Ok(()) => {
-+						delivered += 1;
-+						continue;
-+					},
-+					// The receiver has been dropped.
-+					Err(error) if !error.is_full() => {
-+						closed.push(index);
-+						continue;
-+					},
-+					Err(error) => notification = error.into_inner(),
-+				}
-+			}
-+
-+			if backlog.queue.len() < backlog.capacity {
-+				backlog.queue.push_back(notification);
++		sinks.retain_mut(|sink| match sink.try_send(message.notification.clone()) {
++			Ok(()) => {
 +				delivered += 1;
-+			} else {
++				true
++			},
++			Err(error) if error.is_full() => {
 +				discarded += 1;
-+			}
-+		}
-+		for index in closed.into_iter().rev() {
-+			sinks.remove(index);
-+			backlogs.remove(index);
-+		}
++				true
++			},
++			// The receiver has been dropped.
++			Err(_) => false,
++		});
 +		if sinks.is_empty() {
 +			self.message_sinks.remove(&topic);
-+			self.backlogs.remove(&topic);
 +		}
 +
 +		trace!(
@@ -243,56 +195,10 @@ index de1c443..98e7d72 100644
 +			self.state_machine.forget_incoming(&message);
 +		}
 +	}
-+
-+	/// Move the messages that were waiting for room in a channel into it, as far as it has some.
-+	///
-+	/// The engine is woken when a full channel is read from.
-+	fn flush_backlogs(&mut self, cx: &mut Context) {
-+		for (topic, sinks) in self.message_sinks.iter_mut() {
-+			let Some(backlogs) = self.backlogs.get_mut(topic) else { continue };
-+			for (sink, backlog) in sinks.iter_mut().zip(backlogs.iter_mut()) {
-+				while !backlog.queue.is_empty() {
-+					match sink.poll_ready(cx) {
-+						Poll::Ready(Ok(())) => {
-+							if let Some(notification) = backlog.queue.pop_front() {
-+								// Ready, so there is room; the receiver may have been dropped
-+								// since, which is of no consequence.
-+								let _ = sink.start_send(notification);
-+							}
-+						},
-+						// The receiver has been dropped, nobody will read what is waiting.
-+						Poll::Ready(Err(_)) => backlog.queue.clear(),
-+						Poll::Pending => break,
-+					}
-+				}
-+			}
-+		}
-+	}
-+
-+	/// Forget the subscribers that have been dropped.
-+	fn forget_closed_sinks(&mut self) {
-+		let backlogs = &mut self.backlogs;
-+		self.message_sinks.retain(|topic, sinks| {
-+			let topic_backlogs = backlogs.entry(*topic).or_default();
-+			topic_backlogs.resize_with(sinks.len(), Backlog::default);
-+			let mut index = 0;
-+			while index < sinks.len() {
-+				if sinks[index].is_closed() {
-+					sinks.remove(index);
-+					topic_backlogs.remove(index);
-+				} else {
-+					index += 1;
-+				}
-+			}
-+			!sinks.is_empty()
-+		});
-+		let sinks = &self.message_sinks;
-+		self.backlogs.retain(|topic, _| sinks.contains_key(topic));
-+	}
  }
  
  impl<B: BlockT> Future for GossipEngine<B> {
-@@ -197,149 +381,64 @@ impl<B: BlockT> Future for GossipEngine<B> {
+@@ -197,138 +288,54 @@ impl<B: BlockT> Future for GossipEngine<B> {
  
  	fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
  		let this = &mut *self;
@@ -473,22 +379,737 @@ index de1c443..98e7d72 100644
  			}
  		}
  
-+		this.flush_backlogs(cx);
-+
- 		while let Poll::Ready(()) = this.periodic_maintenance_interval.poll_unpin(cx) {
- 			this.periodic_maintenance_interval.reset(PERIODIC_MAINTENANCE_INTERVAL);
- 			this.state_machine.tick(&mut this.notification_service);
+@@ -365,7 +372,9 @@ mod tests {
+ 	use quickcheck::{Arbitrary, Gen, QuickCheck};
+ 	use sc_network::{
+ 		config::MultiaddrWithPeerId,
+-		service::traits::{Direction, MessageSink, NotificationEvent},
++		service::traits::{
++			Direction, MessageSink, NotificationEvent, ValidationResult as NetworkValidationResult,
++		},
+ 		Event, NetworkBlock, NetworkEventStream, NetworkPeers, NotificationService, Roles,
+ 	};
+ 	use sc_network_common::role::ObservedRole;
+@@ -382,7 +391,16 @@ mod tests {
+ 	use substrate_test_runtime_client::runtime::Block;
  
--			this.message_sinks.retain(|_, sinks| {
--				sinks.retain(|sink| !sink.is_closed());
--				!sinks.is_empty()
--			});
-+			this.forget_closed_sinks();
+ 	#[derive(Clone, Default)]
+-	struct TestNetwork {}
++	struct TestNetwork {
++		inner: Arc<Mutex<TestNetworkInner>>,
++	}
++
++	#[derive(Clone, Default)]
++	struct TestNetworkInner {
++		peer_reports: Vec<(PeerId, ReputationChange)>,
++		/// Changes of the reserved set: whether the peer is added, and the peer.
++		reserved_set_changes: Vec<(bool, PeerId)>,
++	}
+ 
+ 	#[async_trait::async_trait]
+ 	impl NetworkPeers for TestNetwork {
+@@ -398,7 +416,9 @@ mod tests {
+ 			unimplemented!();
  		}
  
- 		Poll::Pending
+-		fn report_peer(&self, _peer_id: PeerId, _cost_benefit: ReputationChange) {}
++		fn report_peer(&self, peer_id: PeerId, cost_benefit: ReputationChange) {
++			self.inner.lock().unwrap().peer_reports.push((peer_id, cost_benefit));
++		}
+ 
+ 		fn peer_reputation(&self, _peer_id: &PeerId) -> i32 {
+ 			unimplemented!()
+@@ -435,17 +455,24 @@ mod tests {
+ 		fn add_peers_to_reserved_set(
+ 			&self,
+ 			_protocol: ProtocolName,
+-			_peers: HashSet<Multiaddr>,
++			peers: HashSet<Multiaddr>,
+ 		) -> Result<(), String> {
+-			unimplemented!();
++			let mut inner = self.inner.lock().unwrap();
++			for peer in peers {
++				let peer = PeerId::try_from_multiaddr(&peer).expect("address of a peer");
++				inner.reserved_set_changes.push((true, peer));
++			}
++			Ok(())
+ 		}
+ 
+ 		fn remove_peers_from_reserved_set(
+ 			&self,
+ 			_protocol: ProtocolName,
+-			_peers: Vec<PeerId>,
++			peers: Vec<PeerId>,
+ 		) -> Result<(), String> {
+-			unimplemented!();
++			let mut inner = self.inner.lock().unwrap();
++			inner.reserved_set_changes.extend(peers.into_iter().map(|peer| (false, peer)));
++			Ok(())
+ 		}
+ 
+ 		fn sync_num_connected(&self) -> usize {
+@@ -534,9 +561,7 @@ mod tests {
+ 			unimplemented!();
+ 		}
+ 
+-		fn send_sync_notification(&mut self, _peer: &PeerId, _notification: Vec<u8>) {
+-			unimplemented!();
+-		}
++		fn send_sync_notification(&mut self, _peer: &PeerId, _notification: Vec<u8>) {}
+ 
+ 		async fn send_async_notification(
+ 			&mut self,
+@@ -687,20 +713,17 @@ mod tests {
+ 	}
+ 
+ 	#[test]
+-	fn forwarding_to_different_size_and_topic_channels() {
++	fn forwarding_to_subscribers_of_different_topics() {
+ 		#[derive(Clone, Debug)]
+-		struct ChannelLengthAndTopic {
+-			length: usize,
++		struct SubscriberTopic {
+ 			topic: H256,
+ 		}
+ 
+-		impl Arbitrary for ChannelLengthAndTopic {
++		impl Arbitrary for SubscriberTopic {
+ 			fn arbitrary(g: &mut Gen) -> Self {
+-				let possible_length = (0..100).collect::<Vec<usize>>();
+ 				let possible_topics = (0..10).collect::<Vec<u64>>();
+ 				Self {
+-					length: *g.choose(&possible_length).unwrap(),
+-					// Make sure channel topics and message topics overlap by choosing a small
++					// Make sure subscriber topics and message topics overlap by choosing a small
+ 					// range.
+ 					topic: H256::from_low_u64_ne(*g.choose(&possible_topics).unwrap()),
+ 				}
+@@ -716,7 +739,7 @@ mod tests {
+ 			fn arbitrary(g: &mut Gen) -> Self {
+ 				let possible_topics = (0..10).collect::<Vec<u64>>();
+ 				Self {
+-					// Make sure channel topics and message topics overlap by choosing a small
++					// Make sure subscriber topics and message topics overlap by choosing a small
+ 					// range.
+ 					topic: H256::from_low_u64_ne(*g.choose(&possible_topics).unwrap()),
+ 				}
+@@ -738,7 +761,7 @@ mod tests {
+ 			}
+ 		}
+ 
+-		fn prop(channels: Vec<ChannelLengthAndTopic>, notifications: Vec<Vec<Message>>) {
++		fn prop(subscribers: Vec<SubscriberTopic>, notifications: Vec<Vec<Message>>) {
+ 			let protocol = ProtocolName::from("/my_protocol");
+ 			let remote_peer = PeerId::random();
+ 			let network = TestNetwork::default();
+@@ -746,13 +769,11 @@ mod tests {
+ 			let (mut tx, rx) = unbounded();
+ 			let notification_service = Box::new(TestNotificationService { rx });
+ 
+-			let num_channels_per_topic = channels.iter().fold(
+-				HashMap::new(),
+-				|mut acc, ChannelLengthAndTopic { topic, .. }| {
++			let num_subscribers_per_topic =
++				subscribers.iter().fold(HashMap::new(), |mut acc, SubscriberTopic { topic }| {
+ 					acc.entry(topic).and_modify(|e| *e += 1).or_insert(1);
+ 					acc
+-				},
+-			);
++				});
+ 
+ 			let expected_msgs_per_topic_all_chan = notifications
+ 				.iter()
+@@ -763,10 +784,12 @@ mod tests {
+ 					acc
+ 				})
+ 				.into_iter()
+-				// Messages are cloned for each channel with the corresponding topic, thus multiply
+-				// with the amount of channels per topic. If there is no channel for a given topic,
+-				// don't expect any messages for the topic to be received.
+-				.map(|(topic, num)| (topic, num_channels_per_topic.get(&topic).unwrap_or(&0) * num))
++				// Messages are cloned for each subscriber of the corresponding topic, thus
++				// multiply with the amount of subscribers per topic. If there is no subscriber
++				// for a given topic, don't expect any messages for the topic to be received.
++				.map(|(topic, num)| {
++					(topic, num_subscribers_per_topic.get(&topic).unwrap_or(&0) * num)
++				})
+ 				.collect::<HashMap<H256, _>>();
+ 
+ 			let mut gossip_engine = GossipEngine::<Block>::new(
+@@ -778,25 +801,11 @@ mod tests {
+ 				None,
+ 			);
+ 
+-			// Create channels.
+-			let (txs, mut rxs) = channels
++			// Create subscribers.
++			let mut rxs = subscribers
+ 				.iter()
+-				.map(|ChannelLengthAndTopic { length, topic }| (*topic, channel(*length)))
+-				.fold((vec![], vec![]), |mut acc, (topic, (tx, rx))| {
+-					acc.0.push((topic, tx));
+-					acc.1.push((topic, rx));
+-					acc
+-				});
+-
+-			// Insert sender sides into `gossip_engine`.
+-			for (topic, tx) in txs {
+-				match gossip_engine.message_sinks.get_mut(&topic) {
+-					Some(entry) => entry.push(tx),
+-					None => {
+-						gossip_engine.message_sinks.insert(topic, vec![tx]);
+-					},
+-				}
+-			}
++				.map(|SubscriberTopic { topic }| (*topic, gossip_engine.messages_for(*topic)))
++				.collect::<Vec<_>>();
+ 
+ 			// Register the remote peer.
+ 			tx.start_send(NotificationEvent::NotificationStreamOpened {
+@@ -808,6 +817,7 @@ mod tests {
+ 			.unwrap();
+ 
+ 			// Send messages into the network event stream.
++			let mut num_events = 1;
+ 			for (i_notification, messages) in notifications.iter().enumerate() {
+ 				let messages: Vec<Vec<u8>> = messages
+ 					.into_iter()
+@@ -832,14 +842,16 @@ mod tests {
+ 						notification: message,
+ 					})
+ 					.unwrap();
++					num_events += 1;
+ 				}
+ 			}
+ 
+ 			let mut received_msgs_per_topic_all_chan = HashMap::<H256, _>::new();
+ 
+-			// Poll both gossip engine and each receiver and track the amount of received messages.
++			// Poll the gossip engine and read every receiver after each poll, which guarantees
++			// they receive every message.
+ 			block_on(poll_fn(|cx| {
+-				loop {
++				for _ in 0..num_events / MAX_INBOUND_EVENTS_PER_POLL + 2 {
+ 					if let Poll::Ready(()) = gossip_engine.poll_unpin(cx) {
+ 						unreachable!(
+ 							"Event stream sender side is not dropped, thus gossip engine does not \
+@@ -847,27 +859,22 @@ mod tests {
+ 						);
+ 					}
+ 
+-					let mut progress = false;
+-
+ 					for (topic, rx) in rxs.iter_mut() {
+-						match rx.poll_next_unpin(cx) {
+-							Poll::Ready(Some(_)) => {
+-								progress = true;
+-								received_msgs_per_topic_all_chan
+-									.entry(*topic)
+-									.and_modify(|e| *e += 1)
+-									.or_insert(1);
+-							},
+-							Poll::Ready(None) => {
+-								unreachable!("Sender side of channel is never dropped")
+-							},
+-							Poll::Pending => {},
++						loop {
++							match rx.poll_next_unpin(cx) {
++								Poll::Ready(Some(_)) => {
++									received_msgs_per_topic_all_chan
++										.entry(*topic)
++										.and_modify(|e| *e += 1)
++										.or_insert(1);
++								},
++								Poll::Ready(None) => {
++									unreachable!("Sender side of channel is never dropped")
++								},
++								Poll::Pending => break,
++							}
+ 						}
+ 					}
+-
+-					if !progress {
+-						break;
+-					}
+ 				}
+ 				Poll::Ready(())
+ 			}));
+@@ -879,7 +886,7 @@ mod tests {
+ 					expected_num,
+ 				);
+ 			}
+-			for (received_topic, received_num) in expected_msgs_per_topic_all_chan.iter() {
++			for (received_topic, received_num) in received_msgs_per_topic_all_chan.iter() {
+ 				assert_eq!(
+ 					expected_msgs_per_topic_all_chan.get(&received_topic).unwrap_or(&0),
+ 					received_num,
+@@ -890,10 +897,463 @@ mod tests {
+ 		// Past regressions.
+ 		prop(vec![], vec![vec![Message { topic: H256::default() }]]);
+ 		prop(
+-			vec![ChannelLengthAndTopic { length: 71, topic: H256::default() }],
++			vec![SubscriberTopic { topic: H256::default() }],
+ 			vec![vec![Message { topic: H256::default() }]],
+ 		);
+ 
+ 		QuickCheck::new().quickcheck(prop as fn(_, _))
+ 	}
++
++	/// Validator keeping every message under the topic in its first byte, and recording the
++	/// connections and disconnections of peers it's told about.
++	#[derive(Default)]
++	struct RecordingValidator {
++		/// Whether the peer connected or disconnected, and the peer.
++		peer_events: Mutex<Vec<(bool, PeerId)>>,
++	}
++
++	impl Validator<Block> for RecordingValidator {
++		fn new_peer(
++			&self,
++			_context: &mut dyn ValidatorContext<Block>,
++			who: &PeerId,
++			_role: ObservedRole,
++		) {
++			self.peer_events.lock().unwrap().push((true, *who));
++		}
++
++		fn peer_disconnected(&self, _context: &mut dyn ValidatorContext<Block>, who: &PeerId) {
++			self.peer_events.lock().unwrap().push((false, *who));
++		}
++
++		fn validate(
++			&self,
++			_context: &mut dyn ValidatorContext<Block>,
++			_sender: &PeerId,
++			data: &[u8],
++		) -> ValidationResult<H256> {
++			ValidationResult::ProcessAndKeep(topic(data[0]))
++		}
++	}
++
++	fn topic(id: u8) -> H256 {
++		H256::from_low_u64_be(id.into())
++	}
++
++	/// Message of the topic `topic`, made unique by `id`.
++	fn message(topic: u8, id: u32) -> Vec<u8> {
++		let mut message = vec![topic];
++		message.extend(id.to_le_bytes());
++		message
++	}
++
++	struct TestEngine {
++		engine: GossipEngine<Block>,
++		notifications: UnboundedSender<NotificationEvent>,
++		sync: TestSync,
++		network: TestNetwork,
++		validator: Arc<RecordingValidator>,
++		waker: Arc<CountingWaker>,
++	}
++
++	impl TestEngine {
++		fn new() -> Self {
++			let network = TestNetwork::default();
++			let sync = TestSync::default();
++			let (notifications, rx) = unbounded();
++			let validator = Arc::new(RecordingValidator::default());
++			let engine = GossipEngine::<Block>::new(
++				network.clone(),
++				sync.clone(),
++				Box::new(TestNotificationService { rx }),
++				"/my_protocol",
++				validator.clone(),
++				None,
++			);
++			Self { engine, notifications, sync, network, validator, waker: Default::default() }
++		}
++
++		fn notify(&self, event: NotificationEvent) {
++			self.notifications.unbounded_send(event).unwrap();
++		}
++
++		fn sync_event(&self, event: SyncEvent) {
++			self.sync.inner.lock().unwrap().event_senders[0].unbounded_send(event).unwrap();
++		}
++
++		fn connect(&self, peer: PeerId) {
++			self.notify(NotificationEvent::NotificationStreamOpened {
++				peer,
++				direction: Direction::Inbound,
++				negotiated_fallback: None,
++				handshake: Roles::FULL.encode(),
++			});
++		}
++
++		fn receive(&self, peer: PeerId, message: Vec<u8>) {
++			self.notify(NotificationEvent::NotificationReceived { peer, notification: message });
++		}
++
++		/// Poll the engine once, which never terminates it.
++		fn poll(&mut self) {
++			let waker = futures::task::waker_ref(&self.waker);
++			let mut cx = Context::from_waker(&waker);
++			assert!(self.engine.poll_unpin(&mut cx).is_pending());
++		}
++
++		/// Poll the engine until it has taken every inbound event sent so far.
++		fn poll_until_idle(&mut self) {
++			loop {
++				let woken = self.waker.count();
++				self.poll();
++				if self.waker.count() == woken {
++					break;
++				}
++			}
++		}
++
++		fn reputation_changes(&self, peer: PeerId) -> Vec<i32> {
++			let inner = self.network.inner.lock().unwrap();
++			inner
++				.peer_reports
++				.iter()
++				.filter(|(p, _)| *p == peer)
++				.map(|(_, r)| r.value)
++				.collect()
++		}
++
++		fn retained(&mut self, id: u8) -> Vec<Vec<u8>> {
++			self.engine.state_machine.messages_for(topic(id)).map(|n| n.message).collect()
++		}
++	}
++
++	/// Waker counting how many times it's woken.
++	#[derive(Default)]
++	struct CountingWaker(std::sync::atomic::AtomicUsize);
++
++	impl CountingWaker {
++		fn count(&self) -> usize {
++			self.0.load(std::sync::atomic::Ordering::SeqCst)
++		}
++	}
++
++	impl futures::task::ArcWake for CountingWaker {
++		fn wake_by_ref(arc_self: &Arc<Self>) {
++			arc_self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++		}
++	}
++
++	/// Read the messages `rx` holds.
++	fn read(rx: &mut Receiver<TopicNotification>) -> Vec<TopicNotification> {
++		std::iter::from_fn(|| rx.try_recv().ok()).collect()
++	}
++
++	#[test]
++	fn poll_takes_at_most_1024_inbound_events_and_wakes_itself_if_more_may_remain() {
++		let mut test = TestEngine::new();
++
++		let mut validations = Vec::new();
++		for _ in 0..1_500 {
++			let (result_tx, result_rx) = tokio::sync::oneshot::channel();
++			test.notify(NotificationEvent::ValidateInboundSubstream {
++				peer: PeerId::random(),
++				handshake: Roles::FULL.encode(),
++				result_tx,
++			});
++			validations.push(result_rx);
++			test.sync_event(SyncEvent::PeerConnected {
++				peer_id: PeerId::random(),
++				roles: Roles::FULL,
++			});
++		}
++
++		let mut num_answered = 0;
++		let mut num_taken = |test: &TestEngine| {
++			validations.retain_mut(|rx| match rx.try_recv() {
++				Ok(result) => {
++					assert_eq!(result, NetworkValidationResult::Accept);
++					num_answered += 1;
++					false
++				},
++				Err(_) => true,
++			});
++			num_answered + test.network.inner.lock().unwrap().reserved_set_changes.len()
++		};
++
++		test.poll();
++		assert_eq!(num_taken(&test), 1024);
++		assert_eq!(test.waker.count(), 1);
++
++		test.poll();
++		assert_eq!(num_taken(&test), 2048);
++		assert_eq!(test.waker.count(), 2);
++
++		// The remaining events are taken, and there's nothing left to wake the engine for.
++		test.poll();
++		assert_eq!(num_taken(&test), 3000);
++		assert_eq!(test.waker.count(), 2);
++		assert!(test
++			.network
++			.inner
++			.lock()
++			.unwrap()
++			.reserved_set_changes
++			.iter()
++			.all(|(added, _)| *added));
++
++		// A new event wakes it up.
++		test.sync_event(SyncEvent::PeerDisconnected(PeerId::random()));
++		assert_eq!(test.waker.count(), 3);
++	}
++
++	#[test]
++	fn subscribers_that_never_read_do_not_hold_the_engine_back() {
++		let mut test = TestEngine::new();
++		let mut idle = (0..3).map(|_| test.engine.messages_for(topic(1))).collect::<Vec<_>>();
++		let mut reader = test.engine.messages_for(topic(1));
++		let mut other_reader = test.engine.messages_for(topic(2));
++		let (peer1, peer2) = (PeerId::random(), PeerId::random());
++		test.connect(peer1);
++		test.connect(peer2);
++
++		let mut expected = Vec::new();
++		let mut validations = Vec::new();
++		let mut lifecycle_peers = Vec::new();
++		let mut sync_peers = Vec::new();
++		for i in 0..5_000u32 {
++			let sender = if i % 3 == 0 { peer2 } else { peer1 };
++			test.receive(sender, message(1, i));
++			expected.push(TopicNotification { message: message(1, i), sender: Some(sender) });
++
++			if i % 4 == 0 {
++				// A copy from the other peer, which isn't delivered again.
++				test.receive(if sender == peer1 { peer2 } else { peer1 }, message(1, i));
++			}
++
++			if i % 100 == 0 {
++				let (result_tx, result_rx) = tokio::sync::oneshot::channel();
++				test.notify(NotificationEvent::ValidateInboundSubstream {
++					peer: PeerId::random(),
++					handshake: Roles::FULL.encode(),
++					result_tx,
++				});
++				validations.push(result_rx);
++
++				let peer = PeerId::random();
++				test.connect(peer);
++				test.notify(NotificationEvent::NotificationStreamClosed { peer });
++				lifecycle_peers.push(peer);
++
++				let peer = PeerId::random();
++				test.sync_event(SyncEvent::PeerConnected { peer_id: peer, roles: Roles::FULL });
++				test.sync_event(SyncEvent::PeerDisconnected(peer));
++				sync_peers.push(peer);
++			}
++		}
++		test.receive(peer1, message(2, 0));
++
++		// Read after every poll.
++		let mut received = Vec::new();
++		loop {
++			let woken = test.waker.count();
++			test.poll();
++			received.extend(read(&mut reader));
++			if test.waker.count() == woken {
++				break;
++			}
++		}
++
++		// The subscriber that reads gets every message exactly once, in order.
++		assert_eq!(received, expected);
++		assert_eq!(
++			read(&mut other_reader),
++			vec![TopicNotification { message: message(2, 0), sender: Some(peer1) }]
++		);
++
++		// Those that never read get as many as they can hold.
++		for idle in &mut idle {
++			assert_eq!(read(idle), expected[..SUBSCRIBER_BUFFER_SIZE].to_vec());
++		}
++
++		// Meanwhile, every other event was handled.
++		for mut validation in validations {
++			assert_eq!(validation.try_recv(), Ok(NetworkValidationResult::Accept));
++		}
++		let expected_peer_events = [(true, peer1), (true, peer2)]
++			.into_iter()
++			.chain(lifecycle_peers.iter().flat_map(|peer| [(true, *peer), (false, *peer)]))
++			.collect::<Vec<_>>();
++		assert_eq!(*test.validator.peer_events.lock().unwrap(), expected_peer_events);
++		let expected_reserved_set_changes = sync_peers
++			.iter()
++			.flat_map(|peer| [(true, *peer), (false, *peer)])
++			.collect::<Vec<_>>();
++		assert_eq!(
++			test.network.inner.lock().unwrap().reserved_set_changes,
++			expected_reserved_set_changes
++		);
++
++		// Every message is retained, whether or not every subscriber got it.
++		assert_eq!(test.retained(1).len(), 5_000);
++	}
++
++	#[test]
++	fn subscriber_that_never_reads_holds_its_initial_messages_and_1024_more() {
++		let mut test = TestEngine::new();
++		let peer = PeerId::random();
++		test.connect(peer);
++		for i in 0..10 {
++			test.receive(peer, message(1, i));
++		}
++		test.poll_until_idle();
++
++		let mut idle = test.engine.messages_for(topic(1));
++		let mut reader = test.engine.messages_for(topic(1));
++		for i in 10..3_000 {
++			test.receive(peer, message(1, i));
++		}
++
++		let mut received = Vec::new();
++		loop {
++			let woken = test.waker.count();
++			test.poll();
++			received.extend(read(&mut reader).into_iter().map(|n| n.message));
++			if test.waker.count() == woken {
++				break;
++			}
++		}
++
++		assert_eq!(received, (0..3_000).map(|i| message(1, i)).collect::<Vec<_>>());
++		assert_eq!(
++			read(&mut idle).into_iter().map(|n| n.message).collect::<Vec<_>>(),
++			(0..10 + 1024).map(|i| message(1, i)).collect::<Vec<_>>(),
++		);
++	}
++
++	#[test]
++	fn message_discarded_for_every_subscriber_is_treated_as_never_received() {
++		let mut test = TestEngine::new();
++		let mut full = test.engine.messages_for(topic(1));
++		let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
++		test.connect(peer_a);
++		test.connect(peer_b);
++		for i in 0..SUBSCRIBER_BUFFER_SIZE as u32 {
++			test.receive(peer_a, message(1, i));
++		}
++		test.poll_until_idle();
++
++		// Discarded for the only subscriber: neither retained nor known.
++		let discarded = message(1, u32::MAX);
++		test.receive(peer_a, discarded.clone());
++		test.poll_until_idle();
++		assert!(!test.retained(1).contains(&discarded));
++
++		// So a later copy, even from the same peer, is processed as new without penalizing it.
++		test.receive(peer_a, discarded.clone());
++		test.poll_until_idle();
++		assert!(!test.retained(1).contains(&discarded));
++		assert_eq!(test.reputation_changes(peer_a).len(), SUBSCRIBER_BUFFER_SIZE + 2);
++		assert!(test.reputation_changes(peer_a).iter().all(|value| *value > 0));
++
++		// Once there's room, a later copy is delivered, and retained.
++		assert_eq!(full.try_recv().unwrap().message, message(1, 0));
++		test.receive(peer_b, discarded.clone());
++		test.poll_until_idle();
++		assert!(test.retained(1).contains(&discarded));
++		assert_eq!(test.reputation_changes(peer_b), vec![test.reputation_changes(peer_a)[0]]);
++
++		// Delivered messages remain known: copies aren't delivered again. `peer_a` never had its
++		// copy received, while `peer_b` sent it twice.
++		read(&mut full);
++		test.receive(peer_a, discarded.clone());
++		test.receive(peer_b, discarded.clone());
++		test.poll_until_idle();
++		assert!(read(&mut full).is_empty());
++		assert!(test.reputation_changes(peer_a).iter().all(|value| *value > 0));
++		assert_eq!(test.reputation_changes(peer_b).len(), 2);
++		assert!(test.reputation_changes(peer_b)[1] < 0);
++
++		// New subscribers get the delivered message, once.
++		let mut late = test.engine.messages_for(topic(1));
++		let late_messages = read(&mut late);
++		assert_eq!(late_messages.iter().filter(|n| n.message == discarded).count(), 1);
++		assert_eq!(late_messages.len(), SUBSCRIBER_BUFFER_SIZE + 1);
++	}
++
++	#[test]
++	fn message_delivered_to_some_subscribers_is_known_and_retained() {
++		let mut test = TestEngine::new();
++		let mut full = test.engine.messages_for(topic(1));
++		let mut reader = test.engine.messages_for(topic(1));
++		let (peer_a, peer_b) = (PeerId::random(), PeerId::random());
++		test.connect(peer_a);
++		test.connect(peer_b);
++		for i in 0..SUBSCRIBER_BUFFER_SIZE as u32 {
++			test.receive(peer_a, message(1, i));
++		}
++		test.poll_until_idle();
++		read(&mut reader);
++
++		let delivered = message(1, u32::MAX);
++		test.receive(peer_a, delivered.clone());
++		test.receive(peer_b, delivered.clone());
++		test.poll_until_idle();
++
++		assert_eq!(
++			read(&mut reader),
++			vec![TopicNotification { message: delivered.clone(), sender: Some(peer_a) }]
++		);
++		assert!(test.retained(1).contains(&delivered));
++		assert_eq!(read(&mut full).len(), SUBSCRIBER_BUFFER_SIZE);
++	}
++
++	#[test]
++	fn message_of_a_topic_without_subscribers_is_retained() {
++		let mut test = TestEngine::new();
++		let peer = PeerId::random();
++		test.connect(peer);
++		test.receive(peer, message(1, 0));
++		test.poll_until_idle();
++
++		assert_eq!(test.retained(1), vec![message(1, 0)]);
++	}
++
++	#[test]
++	fn new_subscriber_reads_every_retained_message() {
++		let mut test = TestEngine::new();
++		let peer = PeerId::random();
++		test.connect(peer);
++		for i in 0..5_000 {
++			test.receive(peer, message(1, i));
++		}
++		test.poll_until_idle();
++
++		let mut subscriber = test.engine.messages_for(topic(1));
++		assert_eq!(
++			read(&mut subscriber).into_iter().map(|n| n.message).collect::<Vec<_>>(),
++			(0..5_000).map(|i| message(1, i)).collect::<Vec<_>>(),
++		);
++
++		// And then receives new ones.
++		test.receive(peer, message(1, 5_000));
++		test.poll_until_idle();
++		assert_eq!(
++			read(&mut subscriber).into_iter().map(|n| n.message).collect::<Vec<_>>(),
++			vec![message(1, 5_000)],
++		);
++	}
++
++	#[test]
++	fn dropped_subscribers_are_forgotten() {
++		let mut test = TestEngine::new();
++		let peer = PeerId::random();
++		test.connect(peer);
++		drop(test.engine.messages_for(topic(1)));
++		test.receive(peer, message(1, 0));
++		test.poll_until_idle();
++
++		// The message isn't discarded for the dropped subscriber, so it's retained.
++		assert!(test.engine.message_sinks.is_empty());
++		assert_eq!(test.retained(1), vec![message(1, 0)]);
++	}
+ }
 diff --git a/substrate/client/network-gossip/src/state_machine.rs b/substrate/client/network-gossip/src/state_machine.rs
-index 8a850fa..ca8754c 100644
+index 8a850fa4d5c..ad5c0b56b54 100644
 --- a/substrate/client/network-gossip/src/state_machine.rs
 +++ b/substrate/client/network-gossip/src/state_machine.rs
 @@ -64,6 +64,25 @@ pub struct TopicNotification {
@@ -597,8 +1218,94 @@ index 8a850fa..ca8754c 100644
  	/// Send all messages with given topic to a peer.
  	pub fn send_topic(
  		&mut self,
+@@ -1055,4 +1118,85 @@ mod tests {
+ 		assert!(consensus.messages.is_empty());
+ 		assert!(network.inner.lock().unwrap().peer_reports.is_empty());
+ 	}
++
++	#[test]
++	fn forgotten_message_is_neither_retained_nor_known() {
++		// Like GRANDPA, which re-broadcasts every message it keeps.
++		struct BroadcastAndKeep;
++		impl Validator<Block> for BroadcastAndKeep {
++			fn validate(
++				&self,
++				context: &mut dyn ValidatorContext<Block>,
++				_sender: &PeerId,
++				data: &[u8],
++			) -> ValidationResult<H256> {
++				context.broadcast_message(H256::default(), data.to_vec(), false);
++				ValidationResult::ProcessAndKeep(H256::default())
++			}
++		}
++
++		let mut consensus =
++			ConsensusGossip::<Block>::new(Arc::new(BroadcastAndKeep), "/foo".into(), None);
++		let mut network = NoOpNetwork::default();
++		let mut notification_service: Box<dyn NotificationService> =
++			Box::new(NoOpNotificationService::default());
++
++		let peer_id = PeerId::random();
++		consensus.new_peer(&mut notification_service, peer_id, ObservedRole::Full);
++
++		// An older copy of another message is kept.
++		let kept = vec![4, 5, 6];
++		consensus.register_message(H256::default(), kept.clone());
++
++		let message = vec![1, 2, 3];
++		let message_hash = HashingFor::<Block>::hash(&message);
++		// Keeps the broadcast from sending it back, which `NoOpNotificationService` can't do. The
++		// peer is then known to have the message before it sends it.
++		consensus.peers.get_mut(&peer_id).unwrap().known_messages.insert(message_hash);
++
++		let incoming = consensus.on_incoming(
++			&mut network,
++			&mut notification_service,
++			peer_id,
++			vec![message.clone()],
++		);
++		assert_eq!(incoming.len(), 1);
++		assert_eq!(consensus.messages.len(), 2);
++
++		consensus.forget_incoming(&incoming[0]);
++		assert_eq!(
++			consensus.messages_for(H256::default()).map(|n| n.message).collect::<Vec<_>>(),
++			vec![kept]
++		);
++		assert!(consensus.known_messages.peek(&message_hash).is_none());
++		// The peer was known to have the message before sending it, which is kept.
++		assert!(consensus.peers[&peer_id].known_messages.contains(&message_hash));
++
++		// A later copy is processed as new, and the peer isn't penalized.
++		let incoming =
++			consensus.on_incoming(&mut network, &mut notification_service, peer_id, vec![message]);
++		assert_eq!(incoming.len(), 1);
++		assert!(network.inner.lock().unwrap().peer_reports.iter().all(|(_, r)| r.value > 0));
++	}
++
++	#[test]
++	fn forgotten_message_is_no_longer_known_to_its_sender() {
++		let mut consensus = ConsensusGossip::<Block>::new(Arc::new(AllowAll), "/foo".into(), None);
++		let mut network = NoOpNetwork::default();
++		let mut notification_service: Box<dyn NotificationService> =
++			Box::new(NoOpNotificationService::default());
++
++		let peer_id = PeerId::random();
++		consensus.new_peer(&mut notification_service, peer_id, ObservedRole::Full);
++
++		let message = vec![1, 2, 3];
++		let message_hash = HashingFor::<Block>::hash(&message);
++		let incoming =
++			consensus.on_incoming(&mut network, &mut notification_service, peer_id, vec![message]);
++		consensus.forget_incoming(&incoming[0]);
++
++		assert!(consensus.messages.is_empty());
++		assert!(consensus.known_messages.peek(&message_hash).is_none());
++		assert!(!consensus.peers[&peer_id].known_messages.contains(&message_hash));
++	}
+ }
 diff --git a/substrate/client/network/src/config.rs b/substrate/client/network/src/config.rs
-index 6e653ac..d5b9e63 100644
+index 6e653ac83c5..d5b9e6350a5 100644
 --- a/substrate/client/network/src/config.rs
 +++ b/substrate/client/network/src/config.rs
 @@ -24,7 +24,10 @@
@@ -614,7 +1321,7 @@ index 6e653ac..d5b9e63 100644
  		IncomingRequest, OutgoingResponse, ProtocolConfig as RequestResponseConfig,
  	},
 diff --git a/substrate/client/network/src/protocol.rs b/substrate/client/network/src/protocol.rs
-index e3eb6d7..d6766e9 100644
+index e3eb6d7b4cf..d6766e96977 100644
 --- a/substrate/client/network/src/protocol.rs
 +++ b/substrate/client/network/src/protocol.rs
 @@ -46,7 +46,10 @@ use notifications::{Notifications, NotificationsOut};
@@ -630,7 +1337,7 @@ index e3eb6d7..d6766e9 100644
  mod notifications;
  
 diff --git a/substrate/client/network/src/protocol/notifications.rs b/substrate/client/network/src/protocol/notifications.rs
-index 2691496..190eda2 100644
+index 2691496234a..190eda28f51 100644
 --- a/substrate/client/network/src/protocol/notifications.rs
 +++ b/substrate/client/network/src/protocol/notifications.rs
 @@ -22,7 +22,10 @@
@@ -646,7 +1353,7 @@ index 2691496..190eda2 100644
  
  pub(crate) use self::service::ProtocolHandle;
 diff --git a/substrate/client/network/src/protocol/notifications/service/metrics.rs b/substrate/client/network/src/protocol/notifications/service/metrics.rs
-index f24f73f..f09c46f 100644
+index f24f73fc556..f09c46f0446 100644
 --- a/substrate/client/network/src/protocol/notifications/service/metrics.rs
 +++ b/substrate/client/network/src/protocol/notifications/service/metrics.rs
 @@ -53,3 +53,14 @@ pub fn register_notification_received(
@@ -665,7 +1372,7 @@ index f24f73f..f09c46f 100644
 +	}
 +}
 diff --git a/substrate/client/network/src/protocol/notifications/service/mod.rs b/substrate/client/network/src/protocol/notifications/service/mod.rs
-index f585f77..8113159 100644
+index f585f77e690..8113159164c 100644
 --- a/substrate/client/network/src/protocol/notifications/service/mod.rs
 +++ b/substrate/client/network/src/protocol/notifications/service/mod.rs
 @@ -17,6 +17,40 @@
@@ -2141,8 +2848,896 @@ index f585f77..8113159 100644
 -		.take(2) // Last two tokens give the protocol name and version
 -		.fold("mpsc-notification-to-protocol".into(), |acc, val| format!("{}-{}", acc, val))
 -}
+diff --git a/substrate/client/network/src/protocol/notifications/service/tests.rs b/substrate/client/network/src/protocol/notifications/service/tests.rs
+index 32ccb3348ad..e284944b819 100644
+--- a/substrate/client/network/src/protocol/notifications/service/tests.rs
++++ b/substrate/client/network/src/protocol/notifications/service/tests.rs
+@@ -842,3 +842,883 @@ async fn set_handshake() {
+ 
+ 	assert!(notif.try_set_handshake(vec![1, 3, 3, 7]).is_err());
+ }
++
++/// Return the next event of `notif` if one is buffered.
++fn try_next_event(notif: &mut Box<dyn NotificationService>) -> Option<NotificationEvent> {
++	futures::FutureExt::now_or_never(notif.next_event()).flatten()
++}
++
++/// Read all the buffered events of `notif`.
++fn drain(notif: &mut Box<dyn NotificationService>) -> Vec<NotificationEvent> {
++	std::iter::from_fn(|| try_next_event(notif)).collect()
++}
++
++/// Report a substream of `peer` opened with `handshake`, and return the receiver of the
++/// synchronous notifications sent over it.
++fn open(
++	handle: &mut ProtocolHandle,
++	peer: PeerId,
++	handshake: Vec<u8>,
++) -> futures::channel::mpsc::Receiver<NotificationsSinkMessage> {
++	let (sink, _, sync_rx) = NotificationsSink::new(peer);
++	handle
++		.report_substream_opened(peer, Direction::Inbound, handshake, None, sink)
++		.unwrap();
++	sync_rx
++}
++
++/// Event read by a subscriber, in a form that can be compared.
++#[derive(Debug, Clone, PartialEq, Eq)]
++enum Ev {
++	Validate,
++	Open(Vec<u8>),
++	Close,
++	Data(Vec<u8>),
++}
++
++fn simplify(events: Vec<NotificationEvent>) -> Vec<(PeerId, Ev)> {
++	events
++		.into_iter()
++		.map(|event| match event {
++			NotificationEvent::ValidateInboundSubstream { peer, .. } => (peer.into(), Ev::Validate),
++			NotificationEvent::NotificationStreamOpened { peer, handshake, .. } => {
++				(peer.into(), Ev::Open(handshake))
++			},
++			NotificationEvent::NotificationStreamClosed { peer } => (peer.into(), Ev::Close),
++			NotificationEvent::NotificationReceived { peer, notification } => {
++				(peer.into(), Ev::Data(notification))
++			},
++		})
++		.collect()
++}
++
++fn limits(
++	max_notifications: usize,
++	max_bytes: usize,
++	max_notifications_per_peer: usize,
++	max_bytes_per_peer: usize,
++) -> NotificationBufferLimits {
++	NotificationBufferLimits {
++		max_notifications,
++		max_bytes,
++		max_notifications_per_peer,
++		max_bytes_per_peer,
++	}
++}
++
++/// Protocol handle reporting to `/proto/1`, with metrics registered in the returned registry.
++fn handle_with_metrics(
++	proto: ProtocolHandlePair,
++) -> (ProtocolHandle, prometheus_endpoint::Registry) {
++	let registry = prometheus_endpoint::Registry::new();
++	let (mut handle, _stream) = proto.split();
++	handle.set_metrics(NotificationMetrics::new(Some(&registry)));
++	(handle, registry)
++}
++
++/// Value of the dropped notifications counter of `/proto/1` in `registry`.
++fn num_dropped(registry: &prometheus_endpoint::Registry) -> u64 {
++	registry
++		.gather()
++		.iter()
++		.find(|family| family.get_name() == "substrate_sub_libp2p_notifications_dropped_total")
++		.and_then(|family| {
++			family.get_metric().iter().find(|metric| {
++				metric
++					.get_label()
++					.iter()
++					.any(|label| label.get_name() == "protocol" && label.get_value() == "/proto/1")
++			})
++		})
++		.map_or(0, |metric| metric.get_counter().get_value() as u64)
++}
++
++/// Subscriber `index` of the protocol of `handle`, in the order of creation.
++fn subscriber(handle: &ProtocolHandle, index: usize) -> Arc<Mutex<Subscriber>> {
++	handle.state.lock().subscribers[index].clone()
++}
++
++/// Content of a subscriber's buffer, recounted from its entries.
++#[derive(Debug, Default)]
++struct Recount {
++	notifications: usize,
++	bytes: usize,
++	notifications_per_peer: HashMap<PeerId, usize>,
++	bytes_per_peer: HashMap<PeerId, usize>,
++	lifecycle_events_per_peer: HashMap<PeerId, usize>,
++	live: usize,
++	tombstones: usize,
++}
++
++fn recount(subscriber: &Subscriber) -> Recount {
++	let mut recount = Recount::default();
++	for slot in &subscriber.slots {
++		let Some(event) = &slot.event else {
++			recount.tombstones += 1;
++			continue;
++		};
++		recount.live += 1;
++		match event {
++			BufferedEvent::NotificationReceived { peer, notification } => {
++				recount.notifications += 1;
++				recount.bytes += notification.len();
++				*recount.notifications_per_peer.entry(*peer).or_default() += 1;
++				*recount.bytes_per_peer.entry(*peer).or_default() += notification.len();
++			},
++			BufferedEvent::NotificationStreamOpened { peer, .. } |
++			BufferedEvent::NotificationStreamClosed { peer, .. } => {
++				*recount.lifecycle_events_per_peer.entry(*peer).or_default() += 1;
++			},
++			BufferedEvent::ValidateInboundSubstream { .. } => {},
++		}
++	}
++	recount
++}
++
++#[test]
++fn default_buffer_limits_are_within_bounds() {
++	let limits = NotificationBufferLimits::default();
++
++	assert!((1_024..=100_000).contains(&limits.max_notifications));
++	assert!((1024 * 1024..=64 * 1024 * 1024).contains(&limits.max_bytes));
++	assert!((256..=limits.max_notifications).contains(&limits.max_notifications_per_peer));
++	assert!((256 * 1024..=limits.max_bytes).contains(&limits.max_bytes_per_peer));
++}
++
++#[tokio::test]
++async fn burst_without_reads_keeps_as_many_as_the_tightest_limit_allows() {
++	// (limits, size of the notifications, number of notifications returned)
++	let cases = [
++		(limits(5, 1_000, 1_000, 1_000), 10, 5),
++		(limits(1_000, 95, 1_000, 1_000), 10, 9),
++		(limits(1_000, 100, 1_000, 1_000), 10, 10),
++		(limits(1_000, 1_000, 3, 1_000), 10, 3),
++		(limits(1_000, 1_000, 1_000, 70), 10, 7),
++		(limits(4, 1_000, 6, 35), 10, 3),
++		(limits(1_000, 1_000, 1_000, 5), 10, 0),
++		(limits(4, 0, 1_000, 0), 0, 4),
++		(limits(0, 1_000, 1_000, 1_000), 1, 0),
++	];
++
++	for (limits, size, expected) in cases {
++		let (proto, mut notif) =
++			notification_service_with_limits("/proto/1".into(), limits.clone());
++		let (mut handle, registry) = handle_with_metrics(proto);
++		let peer = PeerId::random();
++		let _sync_rx = open(&mut handle, peer, vec![1]);
++
++		for i in 0..100u8 {
++			handle.report_notification_received(peer, vec![i; size]).unwrap();
++		}
++
++		let expected_events = std::iter::once((peer, Ev::Open(vec![1])))
++			.chain((0..expected as u8).map(|i| (peer, Ev::Data(vec![i; size]))))
++			.collect::<Vec<_>>();
++		assert_eq!(simplify(drain(&mut notif)), expected_events, "{limits:?}");
++		assert_eq!(num_dropped(&registry), 100 - expected as u64, "{limits:?}");
++	}
++}
++
++#[tokio::test]
++async fn notifications_are_buffered_again_once_read() {
++	let (proto, mut notif) =
++		notification_service_with_limits("/proto/1".into(), limits(2, 1_000, 1_000, 1_000));
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peer = PeerId::random();
++	let _sync_rx = open(&mut handle, peer, vec![1]);
++
++	for i in 0..3 {
++		handle.report_notification_received(peer, vec![i]).unwrap();
++	}
++	assert_eq!(num_dropped(&registry), 1);
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![(peer, Ev::Open(vec![1])), (peer, Ev::Data(vec![0])), (peer, Ev::Data(vec![1]))],
++	);
++
++	// Reading one frees one slot.
++	handle.report_notification_received(peer, vec![3]).unwrap();
++	handle.report_notification_received(peer, vec![4]).unwrap();
++	assert_eq!(
++		simplify(try_next_event(&mut notif).into_iter().collect()),
++		vec![(peer, Ev::Data(vec![3]))]
++	);
++	handle.report_notification_received(peer, vec![5]).unwrap();
++	handle.report_notification_received(peer, vec![6]).unwrap();
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![(peer, Ev::Data(vec![4])), (peer, Ev::Data(vec![5]))],
++	);
++	assert_eq!(num_dropped(&registry), 2);
++}
++
++#[tokio::test]
++async fn notification_too_large_for_the_buffer_is_dropped_but_a_smaller_one_fits() {
++	let (proto, mut notif) =
++		notification_service_with_limits("/proto/1".into(), limits(1_000, 10, 1_000, 1_000));
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peer = PeerId::random();
++	let _sync_rx = open(&mut handle, peer, vec![1]);
++
++	handle.report_notification_received(peer, vec![0; 11]).unwrap();
++	handle.report_notification_received(peer, vec![1; 6]).unwrap();
++	handle.report_notification_received(peer, vec![2; 6]).unwrap();
++	handle.report_notification_received(peer, vec![3; 4]).unwrap();
++
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![(peer, Ev::Open(vec![1])), (peer, Ev::Data(vec![1; 6])), (peer, Ev::Data(vec![3; 4]))],
++	);
++	assert_eq!(num_dropped(&registry), 2);
++}
++
++#[tokio::test]
++async fn per_peer_limits_apply_to_each_peer_separately() {
++	let (proto, mut notif) =
++		notification_service_with_limits("/proto/1".into(), limits(5, 1_000, 2, 1_000));
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peers = [PeerId::random(), PeerId::random(), PeerId::random()];
++	let _sinks = peers.iter().map(|peer| open(&mut handle, *peer, vec![1])).collect::<Vec<_>>();
++	drain(&mut notif);
++
++	for i in 0..4 {
++		for peer in &peers {
++			handle.report_notification_received(*peer, vec![i]).unwrap();
++		}
++	}
++
++	// Two per peer, but only five in total.
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![
++			(peers[0], Ev::Data(vec![0])),
++			(peers[1], Ev::Data(vec![0])),
++			(peers[2], Ev::Data(vec![0])),
++			(peers[0], Ev::Data(vec![1])),
++			(peers[1], Ev::Data(vec![1])),
++		],
++	);
++	assert_eq!(num_dropped(&registry), 12 - 5);
++}
++
++#[tokio::test]
++async fn per_peer_byte_limit_applies_to_each_peer_separately() {
++	let (proto, mut notif) =
++		notification_service_with_limits("/proto/1".into(), limits(1_000, 1_000, 1_000, 8));
++	let (mut handle, _registry) = handle_with_metrics(proto);
++	let (peer1, peer2) = (PeerId::random(), PeerId::random());
++	let _sink1 = open(&mut handle, peer1, vec![1]);
++	let _sink2 = open(&mut handle, peer2, vec![2]);
++	drain(&mut notif);
++
++	for i in 0..3 {
++		handle.report_notification_received(peer1, vec![i; 4]).unwrap();
++		handle.report_notification_received(peer2, vec![i; 4]).unwrap();
++	}
++
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![
++			(peer1, Ev::Data(vec![0; 4])),
++			(peer2, Ev::Data(vec![0; 4])),
++			(peer1, Ev::Data(vec![1; 4])),
++			(peer2, Ev::Data(vec![1; 4])),
++		],
++	);
++}
++
++#[tokio::test]
++async fn lifecycle_events_are_never_discarded_because_of_data_limits() {
++	let (proto, mut notif) =
++		notification_service_with_limits("/proto/1".into(), limits(0, 0, 0, 0));
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peers = (0..100).map(|_| PeerId::random()).collect::<Vec<_>>();
++
++	let mut results = Vec::new();
++	for peer in &peers {
++		let ValidationCallResult::WaitForValidation(rx) =
++			handle.report_incoming_substream(*peer, vec![1]).unwrap()
++		else {
++			panic!("peerset not enabled");
++		};
++		results.push(rx);
++		let _ = open(&mut handle, *peer, vec![2]);
++		handle.report_notification_received(*peer, vec![3]).unwrap();
++		handle.report_substream_closed(*peer).unwrap();
++	}
++	assert_eq!(num_dropped(&registry), 100);
++
++	let events = drain(&mut notif);
++	assert_eq!(events.len(), 300);
++	let mut events = events.into_iter();
++	for peer in &peers {
++		match events.next() {
++			Some(NotificationEvent::ValidateInboundSubstream { peer: p, result_tx, .. }) => {
++				assert_eq!(p, (*peer).into());
++				result_tx.send(ValidationResult::Accept).unwrap();
++			},
++			event => panic!("unexpected event {event:?}"),
++		}
++		assert_eq!(
++			simplify(events.by_ref().take(2).collect()),
++			vec![(*peer, Ev::Open(vec![2])), (*peer, Ev::Close)],
++		);
++	}
++
++	for rx in results {
++		assert_eq!(rx.await.unwrap(), ValidationResult::Accept);
++	}
++}
++
++#[tokio::test]
++async fn reconnections_of_a_peer_never_observed_are_collapsed() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peer = PeerId::random();
++
++	for i in 0..1_000u32 {
++		let _ = open(&mut handle, peer, i.to_le_bytes().to_vec());
++		handle.report_notification_received(peer, vec![1]).unwrap();
++		handle.report_substream_closed(peer).unwrap();
++
++		// At most two opens and closes are buffered, and the memory used stays bounded.
++		let subscriber = subscriber(&handle, 0);
++		let subscriber = subscriber.lock();
++		let recount = recount(&subscriber);
++		assert!(recount.lifecycle_events_per_peer.get(&peer).map_or(0, |n| *n) <= 2);
++		assert!(recount.notifications <= 1);
++		assert!(recount.tombstones <= MIN_TOMBSTONES_BEFORE_COMPACTION + recount.live);
++	}
++
++	// Closed in the end: the latest connection, with its notification.
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![
++			(peer, Ev::Open(999u32.to_le_bytes().to_vec())),
++			(peer, Ev::Data(vec![1])),
++			(peer, Ev::Close)
++		],
++	);
++
++	for i in 0..10u32 {
++		let _ = open(&mut handle, peer, i.to_le_bytes().to_vec());
++		handle.report_notification_received(peer, vec![2]).unwrap();
++		handle.report_substream_closed(peer).unwrap();
++	}
++	let _ = open(&mut handle, peer, vec![7]);
++	handle.report_notification_received(peer, vec![8]).unwrap();
++
++	// Open in the end: only the latest connection is left.
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![(peer, Ev::Open(vec![7])), (peer, Ev::Data(vec![8]))],
++	);
++
++	// The notifications of collapsed connections aren't counted as dropped.
++	assert_eq!(num_dropped(&registry), 0);
++}
++
++#[tokio::test]
++async fn reconnections_of_an_observed_peer_keep_the_notifications_of_the_observed_connection() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peer = PeerId::random();
++
++	let _ = open(&mut handle, peer, vec![1]);
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Open(vec![1]))]);
++
++	handle.report_notification_received(peer, vec![10]).unwrap();
++	handle.report_substream_closed(peer).unwrap();
++	for i in 2..10u8 {
++		let _ = open(&mut handle, peer, vec![i]);
++		handle.report_notification_received(peer, vec![10 * i]).unwrap();
++		handle.report_substream_closed(peer).unwrap();
++		assert!(
++			recount(&subscriber(&handle, 0).lock())
++				.lifecycle_events_per_peer
++				.get(&peer)
++				.map_or(0, |n| *n) <=
++				2
++		);
++	}
++
++	// Closed in the end: the notification of the observed connection and its close.
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Data(vec![10])), (peer, Ev::Close)]);
++
++	let _ = open(&mut handle, peer, vec![11]);
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Open(vec![11]))]);
++
++	handle.report_notification_received(peer, vec![110]).unwrap();
++	handle.report_substream_closed(peer).unwrap();
++	for i in 12..20u8 {
++		let _ = open(&mut handle, peer, vec![i]);
++		handle.report_notification_received(peer, vec![10 * i]).unwrap();
++		handle.report_substream_closed(peer).unwrap();
++	}
++	let _ = open(&mut handle, peer, vec![20]);
++	handle.report_notification_received(peer, vec![200]).unwrap();
++
++	// Open in the end: the observed connection, then the latest one.
++	assert_eq!(
++		simplify(drain(&mut notif)),
++		vec![
++			(peer, Ev::Data(vec![110])),
++			(peer, Ev::Close),
++			(peer, Ev::Open(vec![20])),
++			(peer, Ev::Data(vec![200])),
++		],
++	);
++	assert_eq!(num_dropped(&registry), 0);
++}
++
++#[tokio::test]
++async fn view_matches_latest_reported_state_once_everything_is_read() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, _registry) = handle_with_metrics(proto);
++	let (peer1, peer2) = (PeerId::random(), PeerId::random());
++
++	let _ = open(&mut handle, peer1, vec![1]);
++	let _ = open(&mut handle, peer2, vec![2]);
++	assert_eq!(drain(&mut notif).len(), 2);
++
++	// Without reads: `peer1` reconnects many times and ends up connected with a replaced sink,
++	// `peer2` reconnects many times and ends up disconnected.
++	for i in 0..20u8 {
++		handle.report_substream_closed(peer1).unwrap();
++		let _ = open(&mut handle, peer1, vec![i]);
++		handle.report_substream_closed(peer2).unwrap();
++		let _ = open(&mut handle, peer2, vec![i]);
++	}
++	handle.report_substream_closed(peer2).unwrap();
++	let (sink, _, mut sync_rx) = NotificationsSink::new(peer1);
++	handle.report_notification_sink_replaced(peer1, sink).unwrap();
++
++	let mut events = simplify(drain(&mut notif));
++	events.sort_by_key(|(peer, _)| *peer);
++	let mut expected = vec![(peer1, Ev::Close), (peer1, Ev::Open(vec![19])), (peer2, Ev::Close)];
++	expected.sort_by_key(|(peer, _)| *peer);
++	assert_eq!(events, expected);
++
++	assert!(notif.message_sink(&peer2.into()).is_none());
++	notif.send_sync_notification(&peer1.into(), vec![42]);
++	assert_eq!(
++		sync_rx.try_recv().ok(),
++		Some(NotificationsSinkMessage::Notification { message: vec![42] })
++	);
++}
++
++#[tokio::test]
++async fn subscribers_are_limited_independently() {
++	let (proto, mut notif1) =
++		notification_service_with_limits("/proto/1".into(), limits(3, 1_000, 1_000, 1_000));
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let mut notif2 = notif1.clone().unwrap();
++	let notif3 = notif1.clone().unwrap();
++	let peer = PeerId::random();
++	let _sync_rx = open(&mut handle, peer, vec![1]);
++
++	let mut received1 = Vec::new();
++	for i in 0..10u8 {
++		handle.report_notification_received(peer, vec![i]).unwrap();
++		received1.extend(simplify(drain(&mut notif1)));
++	}
++
++	// `notif1` reads all of them, `notif2` and `notif3` the first three ones.
++	let expected = std::iter::once((peer, Ev::Open(vec![1])))
++		.chain((0..10).map(|i| (peer, Ev::Data(vec![i]))))
++		.collect::<Vec<_>>();
++	assert_eq!(received1, expected);
++	assert_eq!(simplify(drain(&mut notif2)), expected[..4].to_vec());
++	assert_eq!(num_dropped(&registry), 2 * 7);
++
++	// Dropping `notif3` stops delivery to it only.
++	drop(notif3);
++	assert_eq!(handle.state.lock().subscribers.len(), 2);
++	handle.report_notification_received(peer, vec![10]).unwrap();
++	handle.report_substream_closed(peer).unwrap();
++	assert_eq!(simplify(drain(&mut notif1)), vec![(peer, Ev::Data(vec![10])), (peer, Ev::Close)]);
++	assert_eq!(simplify(drain(&mut notif2)), vec![(peer, Ev::Data(vec![10])), (peer, Ev::Close)]);
++	assert_eq!(num_dropped(&registry), 2 * 7);
++}
++
++#[tokio::test]
++async fn clone_starts_with_the_view_of_the_original_and_catches_up() {
++	let (proto, mut notif1) = notification_service("/proto/1".into());
++	let (mut handle, _stream) = proto.split();
++	let (peer1, peer2, peer3, peer4) =
++		(PeerId::random(), PeerId::random(), PeerId::random(), PeerId::random());
++
++	let mut sync_rx1 = open(&mut handle, peer1, vec![1]);
++	let _sync_rx2 = open(&mut handle, peer2, vec![2]);
++	let _sync_rx4 = open(&mut handle, peer4, vec![4]);
++	assert_eq!(drain(&mut notif1).len(), 3);
++
++	// Unread by `notif1`: `peer2` reconnects, `peer3` connects, `peer4` disconnects.
++	handle.report_substream_closed(peer2).unwrap();
++	let _sync_rx2 = open(&mut handle, peer2, vec![22]);
++	let _sync_rx3 = open(&mut handle, peer3, vec![3]);
++	handle.report_notification_received(peer3, vec![30]).unwrap();
++	handle.report_substream_closed(peer4).unwrap();
++
++	let mut notif2 = notif1.clone().unwrap();
++
++	// The clone starts with the view of `notif1`, so it can send to `peer1` right away.
++	notif2.send_sync_notification(&peer1.into(), vec![5]);
++	assert_eq!(
++		sync_rx1.next().await,
++		Some(NotificationsSinkMessage::Notification { message: vec![5] })
++	);
++
++	let mut events2 = simplify(drain(&mut notif2));
++	events2.sort_by_key(|(peer, _)| *peer);
++	let mut expected = vec![
++		(peer2, Ev::Close),
++		(peer2, Ev::Open(vec![22])),
++		(peer3, Ev::Open(vec![3])),
++		(peer4, Ev::Close),
++	];
++	expected.sort_by_key(|(peer, _)| *peer);
++	assert_eq!(events2, expected);
++
++	// Both receive later events, and `notif1` still has its own buffered.
++	handle.report_notification_received(peer3, vec![31]).unwrap();
++	assert_eq!(simplify(drain(&mut notif2)), vec![(peer3, Ev::Data(vec![31]))]);
++	assert_eq!(
++		simplify(drain(&mut notif1)),
++		vec![
++			(peer2, Ev::Close),
++			(peer2, Ev::Open(vec![22])),
++			(peer3, Ev::Open(vec![3])),
++			(peer3, Ev::Data(vec![30])),
++			(peer4, Ev::Close),
++			(peer3, Ev::Data(vec![31])),
++		],
++	);
++}
++
++#[tokio::test]
++async fn replaced_sink_is_used_without_reading() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, _stream) = proto.split();
++	let peer = PeerId::random();
++
++	let _old_rx = open(&mut handle, peer, vec![1]);
++	drain(&mut notif);
++	let message_sink = notif.message_sink(&peer.into()).unwrap();
++
++	let (new_sink, mut new_async_rx, mut new_rx) = NotificationsSink::new(peer);
++	handle.report_notification_sink_replaced(peer, new_sink).unwrap();
++
++	notif.send_sync_notification(&peer.into(), vec![1]);
++	message_sink.send_sync_notification(vec![2]);
++	notif.send_async_notification(&peer.into(), vec![3]).await.unwrap();
++	assert_eq!(
++		new_rx.next().await,
++		Some(NotificationsSinkMessage::Notification { message: vec![1] })
++	);
++	assert_eq!(
++		new_rx.next().await,
++		Some(NotificationsSinkMessage::Notification { message: vec![2] })
++	);
++	assert_eq!(
++		new_async_rx.next().await,
++		Some(NotificationsSinkMessage::Notification { message: vec![3] })
++	);
++}
++
++#[tokio::test]
++async fn sink_replaced_before_the_open_is_read_is_used() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, _stream) = proto.split();
++	let peer = PeerId::random();
++
++	let _old_rx = open(&mut handle, peer, vec![1]);
++	let (new_sink, _, mut new_rx) = NotificationsSink::new(peer);
++	handle.report_notification_sink_replaced(peer, new_sink).unwrap();
++
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Open(vec![1]))]);
++	notif.send_sync_notification(&peer.into(), vec![1]);
++	assert_eq!(
++		new_rx.next().await,
++		Some(NotificationsSinkMessage::Notification { message: vec![1] })
++	);
++}
++
++#[tokio::test]
++async fn waiting_subscriber_is_woken_by_reports() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, _stream) = proto.split();
++	let peer = PeerId::random();
++
++	let task = tokio::spawn(async move {
++		let mut received = Vec::new();
++		while received.len() < 3 {
++			received.push(notif.next_event().await.unwrap());
++		}
++		simplify(received)
++	});
++
++	tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++	let _sync_rx = open(&mut handle, peer, vec![1]);
++	tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++	handle.report_notification_received(peer, vec![2]).unwrap();
++	handle.report_substream_closed(peer).unwrap();
++
++	assert_eq!(
++		task.await.unwrap(),
++		vec![(peer, Ev::Open(vec![1])), (peer, Ev::Data(vec![2])), (peer, Ev::Close)],
++	);
++}
++
++#[tokio::test]
++async fn dropping_the_only_subscriber_rejects_validations() {
++	let (proto, notif) = notification_service("/proto/1".into());
++	let (handle, _stream) = proto.split();
++	let peer = PeerId::random();
++
++	let ValidationCallResult::WaitForValidation(result_rx) =
++		handle.report_incoming_substream(peer, vec![1]).unwrap()
++	else {
++		panic!("peerset not enabled");
++	};
++	drop(notif);
++	assert!(result_rx.await.is_err());
++
++	// No subscriber left.
++	assert!(handle.report_incoming_substream(peer, vec![1]).is_err());
++}
++
++#[tokio::test]
++async fn num_peers_is_shared_by_the_clones_of_the_protocol_handle() {
++	let (proto, _notif) = notification_service("/proto/1".into());
++	let (mut handle, _stream) = proto.split();
++	let other = handle.clone();
++	let (peer1, peer2) = (PeerId::random(), PeerId::random());
++
++	let _ = open(&mut handle, peer1, vec![1]);
++	let _ = open(&mut handle, peer2, vec![1]);
++	assert_eq!(other.num_peers(), 2);
++	handle.report_substream_closed(peer1).unwrap();
++	assert_eq!(other.num_peers(), 1);
++
++	// Closing a peer that isn't connected is ignored.
++	handle.report_substream_closed(peer1).unwrap();
++	assert_eq!(handle.num_peers(), 1);
++}
++
++#[tokio::test]
++async fn reported_states_without_an_open_substream_are_ignored() {
++	let (proto, mut notif) = notification_service("/proto/1".into());
++	let (mut handle, registry) = handle_with_metrics(proto);
++	let peer = PeerId::random();
++
++	handle.report_notification_received(peer, vec![1]).unwrap();
++	handle.report_substream_closed(peer).unwrap();
++	let (sink, _, _) = NotificationsSink::new(peer);
++	handle.report_notification_sink_replaced(peer, sink).unwrap();
++	assert!(drain(&mut notif).is_empty());
++	assert_eq!(num_dropped(&registry), 0);
++
++	// An open while open closes the previous connection first.
++	let _ = open(&mut handle, peer, vec![1]);
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Open(vec![1]))]);
++	let _ = open(&mut handle, peer, vec![2]);
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Close), (peer, Ev::Open(vec![2]))]);
++
++	// Unless the previous connection is never observed.
++	let _ = open(&mut handle, peer, vec![3]);
++	let _ = open(&mut handle, peer, vec![4]);
++	assert_eq!(simplify(drain(&mut notif)), vec![(peer, Ev::Close), (peer, Ev::Open(vec![4]))]);
++}
++
++/// Payload of the notification number `seq` of the connection `connection`, `padding` bytes
++/// larger than the minimum.
++fn payload(connection: u32, seq: u32, padding: usize) -> Vec<u8> {
++	let mut payload = connection.to_le_bytes().to_vec();
++	payload.extend(seq.to_le_bytes());
++	payload.extend(std::iter::repeat(0).take(padding));
++	payload
++}
++
++fn decode(payload: &[u8]) -> (u32, u32) {
++	(
++		u32::from_le_bytes(payload[0..4].try_into().unwrap()),
++		u32::from_le_bytes(payload[4..8].try_into().unwrap()),
++	)
++}
++
++/// What a subscriber has read, checked as it reads.
++#[derive(Default)]
++struct Observer {
++	/// Connection the subscriber observes, for each peer.
++	observed: HashMap<PeerId, u32>,
++	/// Latest connection the subscriber has observed, for each peer.
++	last_observed: HashMap<PeerId, u32>,
++	/// Notifications read, for each connection.
++	read: HashMap<u32, Vec<u32>>,
++}
++
++impl Observer {
++	fn read(&mut self, events: Vec<NotificationEvent>) {
++		for (peer, event) in simplify(events) {
++			match event {
++				Ev::Open(handshake) => {
++					let (connection, _) = decode(&[handshake.clone(), vec![0; 4]].concat());
++					assert!(self.observed.insert(peer, connection).is_none(), "open while open");
++					// Connections are observed in order.
++					assert!(self.last_observed.get(&peer).map_or(true, |last| *last < connection));
++					self.last_observed.insert(peer, connection);
++					self.read.entry(connection).or_default();
++				},
++				Ev::Close => {
++					assert!(self.observed.remove(&peer).is_some(), "close while closed");
++				},
++				Ev::Data(payload) => {
++					let (connection, seq) = decode(&payload);
++					// Only between the open and the close of its connection, in order.
++					assert_eq!(self.observed.get(&peer), Some(&connection));
++					let read = self.read.entry(connection).or_default();
++					assert!(read.last().map_or(true, |last| *last < seq));
++					read.push(seq);
++				},
++				Ev::Validate => unreachable!("no validation requested"),
++			}
++		}
++	}
++}
++
++#[tokio::test]
++async fn random_reports_and_reads_respect_the_buffering_guarantees() {
++	use rand::{rngs::StdRng, Rng, SeedableRng};
++
++	let limits = limits(6, 60, 3, 30);
++	let mut rng = StdRng::seed_from_u64(0x5eed);
++	// Make sure the interesting cases are covered.
++	let (mut num_dropped_total, mut num_collapsed_total) = (0, 0);
++
++	for iteration in 0..30 {
++		// Percentage of the steps in which the slow subscriber reads.
++		let read_percent = [2, 10, 30][iteration % 3];
++		let (proto, mut slow) = notification_service_with_limits("/proto/1".into(), limits.clone());
++		let (mut handle, registry) = handle_with_metrics(proto);
++		// Reads after every report, so it never has anything discarded.
++		let mut fast = slow.clone().unwrap();
++		let peers = [PeerId::random(), PeerId::random(), PeerId::random()];
++
++		// Latest connection of each connected peer, with the receiver of its latest sink.
++		let mut connected = HashMap::<PeerId, (u32, _)>::new();
++		let mut next_connection = 0u32;
++		// Notifications reported over each connection, and whether they were discarded.
++		let mut reported = HashMap::<u32, Vec<(u32, bool)>>::new();
++		let (mut slow_observer, mut fast_observer) = (Observer::default(), Observer::default());
++
++		for _ in 0..2_000 {
++			let peer = peers[rng.gen_range(0..peers.len())];
++			let step = rng.gen_range(0..100);
++			if step < read_percent {
++				match rng.gen_bool(0.5) {
++					true => {
++						let num = rng.gen_range(1..4);
++						let events =
++							std::iter::from_fn(|| try_next_event(&mut slow)).take(num).collect();
++						slow_observer.read(events);
++					},
++					false => slow_observer.read(drain(&mut slow)),
++				}
++			}
++			match rng.gen_range(0..100) {
++				0..=14 => match connected.remove(&peer) {
++					Some(_) => handle.report_substream_closed(peer).unwrap(),
++					None => {
++						let connection = next_connection;
++						next_connection += 1;
++						let sync_rx = open(&mut handle, peer, connection.to_le_bytes().to_vec());
++						connected.insert(peer, (connection, sync_rx));
++						reported.insert(connection, Vec::new());
++					},
++				},
++				15..=19 => {
++					if connected.contains_key(&peer) {
++						let (sink, _, sync_rx) = NotificationsSink::new(peer);
++						handle.report_notification_sink_replaced(peer, sink).unwrap();
++						connected.get_mut(&peer).unwrap().1 = sync_rx;
++					}
++				},
++				_ => {
++					let Some((connection, _)) = connected.get(&peer) else { continue };
++					let seq = reported[connection].len() as u32;
++					let notification = payload(*connection, seq, rng.gen_range(0..8));
++
++					// Discarded exactly if buffering it would exceed a limit.
++					let before = recount(&subscriber(&handle, 0).lock());
++					let size = notification.len();
++					let exceeds = before.notifications >= limits.max_notifications ||
++						before.bytes + size > limits.max_bytes ||
++						before.notifications_per_peer.get(&peer).map_or(0, |n| *n) >=
++							limits.max_notifications_per_peer ||
++						before.bytes_per_peer.get(&peer).map_or(0, |n| *n) + size >
++							limits.max_bytes_per_peer;
++
++					let dropped_before = num_dropped(&registry);
++					handle.report_notification_received(peer, notification).unwrap();
++					let dropped = num_dropped(&registry) - dropped_before;
++					assert_eq!(dropped, u64::from(exceeds));
++					reported.get_mut(connection).unwrap().push((seq, exceeds));
++				},
++			}
++			fast_observer.read(drain(&mut fast));
++
++			let slow_subscriber = subscriber(&handle, 0);
++			let recount = recount(&slow_subscriber.lock());
++			assert!(recount.notifications <= limits.max_notifications);
++			assert!(recount.bytes <= limits.max_bytes);
++			assert!(recount
++				.notifications_per_peer
++				.values()
++				.all(|n| *n <= limits.max_notifications_per_peer));
++			assert!(recount.bytes_per_peer.values().all(|n| *n <= limits.max_bytes_per_peer));
++			assert!(recount.lifecycle_events_per_peer.values().all(|n| *n <= 2));
++			assert!(recount.tombstones <= MIN_TOMBSTONES_BEFORE_COMPACTION + recount.live);
++		}
++		slow_observer.read(drain(&mut slow));
++
++		for (observer, notif) in [(&slow_observer, &mut slow), (&fast_observer, &mut fast)] {
++			// Every notification of an observed connection is read, except the discarded ones.
++			for (connection, read) in &observer.read {
++				let expected = reported[connection]
++					.iter()
++					.filter(|(_, dropped)| !dropped || std::ptr::eq(observer, &fast_observer))
++					.map(|(seq, _)| *seq)
++					.collect::<Vec<_>>();
++				assert_eq!(read, &expected);
++			}
++
++			// The view matches the latest reported state.
++			for peer in &peers {
++				match connected.get_mut(peer) {
++					Some((connection, sync_rx)) => {
++						assert_eq!(observer.observed.get(peer), Some(&*connection));
++						notif.send_sync_notification(&(*peer).into(), vec![42]);
++						assert_eq!(
++							sync_rx.try_recv().ok(),
++							Some(NotificationsSinkMessage::Notification { message: vec![42] })
++						);
++					},
++					None => {
++						assert!(!observer.observed.contains_key(peer));
++						assert!(notif.message_sink(&(*peer).into()).is_none());
++					},
++				}
++			}
++		}
++
++		// The subscriber reading after every report observes every connection and notification.
++		assert_eq!(fast_observer.read.len(), reported.len());
++
++		num_dropped_total += num_dropped(&registry);
++		num_collapsed_total += reported.len() - slow_observer.read.len();
++	}
++
++	assert!(num_dropped_total > 100, "{num_dropped_total}");
++	assert!(num_collapsed_total > 100, "{num_collapsed_total}");
++}
 diff --git a/substrate/client/network/src/service/metrics.rs b/substrate/client/network/src/service/metrics.rs
-index d5ef3d0..94fd73c 100644
+index d5ef3d0be9d..94fd73c448a 100644
 --- a/substrate/client/network/src/service/metrics.rs
 +++ b/substrate/client/network/src/service/metrics.rs
 @@ -328,6 +328,13 @@ impl NotificationMetrics {
@@ -2188,7 +3783,7 @@ index d5ef3d0..94fd73c 100644
  				GaugeVec::new(
  					Opts::new(
 diff --git a/substrate/client/network/src/service/out_events.rs b/substrate/client/network/src/service/out_events.rs
-index 2f77cd6..43b3899 100644
+index 2f77cd6facd..fc186f39f9e 100644
 --- a/substrate/client/network/src/service/out_events.rs
 +++ b/substrate/client/network/src/service/out_events.rs
 @@ -30,6 +30,15 @@
