@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..8b649cd
 --- /dev/null
 +++ b/substrate/client/network-gossip/src/bridge_tests_ote5mc.rs
-@@ -0,0 +1,809 @@
+@@ -0,0 +1,807 @@
 +// This file is part of Substrate.
 +
 +// Copyright (C) Parity Technologies (UK) Ltd.
@@ -63,14 +63,12 @@ index 0000000..8b649cd
 +};
 +use substrate_test_runtime_client::runtime::Block;
 +
-+// The tests declare the values they expect, so that they don't depend on how the implementation
-+// names or defines them.
 +
-+/// Maximum number of inbound events a single poll takes (GE-1).
++/// Maximum number of inbound events a single poll takes.
 +const MAX_EVENTS_PER_POLL: usize = 1024;
 +
 +/// Maximum number of messages a subscriber that never reads holds in addition to its initial
-+/// ones (GE-3).
++/// ones.
 +const MAX_BUFFERED_MESSAGES_PER_SUBSCRIBER: usize = 1024;
 +
 +/// Expected reputation change of a peer sending a new message.
