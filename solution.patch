@@ -1,5 +1,5 @@
 diff --git a/substrate/client/network-gossip/src/bridge.rs b/substrate/client/network-gossip/src/bridge.rs
-index de1c443d934..c36375a4c36 100644
+index de1c443..ae90f39 100644
 --- a/substrate/client/network-gossip/src/bridge.rs
 +++ b/substrate/client/network-gossip/src/bridge.rs
 @@ -17,7 +17,9 @@
@@ -13,14 +13,7 @@ index de1c443d934..c36375a4c36 100644
  	Network, Syncing, Validator,
  };
  
-@@ -37,14 +39,30 @@ use prometheus_endpoint::Registry;
- use sc_network_types::PeerId;
- use sp_runtime::traits::Block as BlockT;
- use std::{
--	collections::{HashMap, VecDeque},
-+	collections::HashMap,
- 	pin::Pin,
- 	sync::Arc,
+@@ -43,8 +45,119 @@ use std::{
  	task::{Context, Poll},
  };
  
@@ -35,22 +28,119 @@ index de1c443d934..c36375a4c36 100644
 +/// poll never has a message discarded.
 +const SUBSCRIBER_BUFFER_SIZE: usize = MAX_INBOUND_EVENTS_PER_POLL;
 +
++/// Messages delivered to a sink that its channel couldn't take yet. They are moved into the
++/// channel, in order, at the start of each poll.
++struct Backlog {
++	messages: VecDeque<TopicNotification>,
++	/// Maximum number of messages in `messages`.
++	capacity: usize,
++}
++
++/// Outcome of [`Backlog::push`].
++enum Push {
++	/// The message is in the channel or waits in the backlog.
++	Delivered,
++	/// Neither the channel nor the backlog has room: the message is discarded for the sink.
++	Discarded,
++	/// The receiver has been dropped.
++	Closed,
++}
++
++impl Backlog {
++	/// Backlog of a sink created by [`GossipEngine::messages_for`], whose channel is sized to hold
++	/// every message it may hold: messages that don't fit are discarded.
++	fn none() -> Self {
++		Self { messages: VecDeque::new(), capacity: 0 }
++	}
++
++	/// Backlog of a sink registered with a channel the engine didn't size: it holds at most
++	/// [`SUBSCRIBER_BUFFER_SIZE`] messages in addition to the channel.
++	fn for_foreign_sink() -> Self {
++		Self { messages: VecDeque::new(), capacity: SUBSCRIBER_BUFFER_SIZE }
++	}
++
++	/// Deliver `notification` to `sink`, after the messages waiting in the backlog.
++	fn push(
++		&mut self,
++		sink: &mut Sender<TopicNotification>,
++		notification: TopicNotification,
++	) -> Push {
++		let notification = if self.messages.is_empty() {
++			match sink.try_send(notification) {
++				Ok(()) => return Push::Delivered,
++				Err(error) if error.is_full() => error.into_inner(),
++				Err(_) => return Push::Closed,
++			}
++		} else if sink.is_closed() {
++			return Push::Closed
++		} else {
++			notification
++		};
++
++		if self.messages.len() < self.capacity {
++			self.messages.push_back(notification);
++			Push::Delivered
++		} else {
++			Push::Discarded
++		}
++	}
++
++	/// Move as many waiting messages as fit into the channel of `sink`. Returns `false` if the
++	/// receiver has been dropped.
++	fn flush(&mut self, sink: &mut Sender<TopicNotification>) -> bool {
++		while let Some(notification) = self.messages.pop_front() {
++			match sink.try_send(notification) {
++				Ok(()) => {},
++				Err(error) if error.is_full() => {
++					self.messages.push_front(error.into_inner());
++					return true
++				},
++				Err(_) => return false,
++			}
++		}
++		true
++	}
++}
++
++/// Keep the sinks of a topic, and their backlogs, for which `keep` returns `true`.
++///
++/// `backlogs` is first made to match `sinks`: sinks registered without a backlog get one.
++fn retain_subscribers(
++	sinks: &mut Vec<Sender<TopicNotification>>,
++	backlogs: &mut Vec<Backlog>,
++	mut keep: impl FnMut(&mut Sender<TopicNotification>, &mut Backlog) -> bool,
++) {
++	backlogs.resize_with(sinks.len(), Backlog::for_foreign_sink);
++	let mut index = 0;
++	while index < sinks.len() {
++		if keep(&mut sinks[index], &mut backlogs[index]) {
++			index += 1;
++		} else {
++			sinks.remove(index);
++			backlogs.remove(index);
++		}
++	}
++}
++
  /// Wraps around an implementation of the [`Network`] trait and provides gossiping capabilities on
  /// top of it.
 +///
 +/// Subscribers created with [`GossipEngine::messages_for`] never slow the engine down: a message
 +/// that doesn't fit in a subscriber's buffer is discarded for that subscriber. A message discarded
 +/// for every subscriber of its topic is treated as if it had never been received, so that a later
-+/// copy of it can be delivered.
++/// copy of it can be delivered. Sinks registered with a channel the engine didn't size (see
++/// [`Backlog`]) also hold a bounded number of messages in the engine, waiting for room.
  pub struct GossipEngine<B: BlockT> {
  	state_machine: ConsensusGossip<B>,
  	network: Box<dyn Network<B> + Send>,
-@@ -58,26 +76,10 @@ pub struct GossipEngine<B: BlockT> {
+@@ -58,26 +171,12 @@ pub struct GossipEngine<B: BlockT> {
  	notification_service: Box<dyn NotificationService>,
  	/// Outgoing events to the consumer.
  	message_sinks: HashMap<B::Hash, Vec<Sender<TopicNotification>>>,
 -	/// Buffered messages (see [`ForwardingState`]).
 -	forwarding_state: ForwardingState<B>,
++	/// `backlogs[topic][i]` holds the messages waiting for `message_sinks[topic][i]`.
++	backlogs: HashMap<B::Hash, Vec<Backlog>>,
  
  	is_terminated: bool,
  }
@@ -72,15 +162,16 @@ index de1c443d934..c36375a4c36 100644
  impl<B: BlockT> Unpin for GossipEngine<B> {}
  
  impl<B: BlockT> GossipEngine<B> {
-@@ -108,7 +110,6 @@ impl<B: BlockT> GossipEngine<B> {
+@@ -108,7 +207,7 @@ impl<B: BlockT> GossipEngine<B> {
  
  			sync_event_stream,
  			message_sinks: HashMap::new(),
 -			forwarding_state: ForwardingState::Idle,
++			backlogs: HashMap::new(),
  
  			is_terminated: false,
  		}
-@@ -139,14 +140,15 @@ impl<B: BlockT> GossipEngine<B> {
+@@ -139,21 +238,26 @@ impl<B: BlockT> GossipEngine<B> {
  	}
  
  	/// Get data of valid, incoming messages for a topic (but might have expired meanwhile).
@@ -102,7 +193,19 @@ index de1c443d934..c36375a4c36 100644
  
  		for notification in past_messages {
  			tx.try_send(notification)
-@@ -190,6 +192,95 @@ impl<B: BlockT> GossipEngine<B> {
+ 				.expect("receiver known to be live, and buffer size known to suffice; qed");
+ 		}
+ 
+-		self.message_sinks.entry(topic).or_default().push(tx);
++		let sinks = self.message_sinks.entry(topic).or_default();
++		let backlogs = self.backlogs.entry(topic).or_default();
++		backlogs.resize_with(sinks.len(), Backlog::for_foreign_sink);
++		sinks.push(tx);
++		backlogs.push(Backlog::none());
+ 
+ 		rx
+ 	}
+@@ -190,6 +294,113 @@ impl<B: BlockT> GossipEngine<B> {
  	pub fn take_notification_service(self) -> Box<dyn NotificationService> {
  		self.notification_service
  	}
@@ -154,28 +257,46 @@ index de1c443d934..c36375a4c36 100644
 +		}
 +	}
 +
++	/// Keep the sinks of every topic, and their backlogs, for which `keep` returns `true`, and
++	/// forget topics left without sinks.
++	fn retain_sinks(
++		&mut self,
++		mut keep: impl FnMut(&mut Sender<TopicNotification>, &mut Backlog) -> bool,
++	) {
++		let backlogs = &mut self.backlogs;
++		self.message_sinks.retain(|topic, sinks| {
++			retain_subscribers(sinks, backlogs.entry(*topic).or_default(), &mut keep);
++			!sinks.is_empty()
++		});
++		let message_sinks = &self.message_sinks;
++		backlogs.retain(|topic, _| message_sinks.contains_key(topic));
++	}
++
 +	/// Deliver `message` to the subscribers of its topic that have room for it.
 +	///
 +	/// If it's discarded for every subscriber, it's forgotten, as if it had never been received.
 +	fn forward(&mut self, message: IncomingMessage<B>) {
 +		let topic = message.topic;
 +		let Some(sinks) = self.message_sinks.get_mut(&topic) else { return };
++		let backlogs = self.backlogs.entry(topic).or_default();
 +
 +		let (mut delivered, mut discarded) = (0usize, 0usize);
-+		sinks.retain_mut(|sink| match sink.try_send(message.notification.clone()) {
-+			Ok(()) => {
-+				delivered += 1;
-+				true
-+			},
-+			Err(error) if error.is_full() => {
-+				discarded += 1;
-+				true
-+			},
-+			// The receiver has been dropped.
-+			Err(_) => false,
++		retain_subscribers(sinks, backlogs, |sink, backlog| {
++			match backlog.push(sink, message.notification.clone()) {
++				Push::Delivered => {
++					delivered += 1;
++					true
++				},
++				Push::Discarded => {
++					discarded += 1;
++					true
++				},
++				Push::Closed => false,
++			}
 +		});
 +		if sinks.is_empty() {
 +			self.message_sinks.remove(&topic);
++			self.backlogs.remove(&topic);
 +		}
 +
 +		trace!(
@@ -198,12 +319,24 @@ index de1c443d934..c36375a4c36 100644
  }
  
  impl<B: BlockT> Future for GossipEngine<B> {
-@@ -197,138 +288,54 @@ impl<B: BlockT> Future for GossipEngine<B> {
+@@ -197,138 +408,57 @@ impl<B: BlockT> Future for GossipEngine<B> {
  
  	fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
  		let this = &mut *self;
 +		let mut budget = MAX_INBOUND_EVENTS_PER_POLL;
-+
+ 
+-		'outer: loop {
+-			match &mut this.forwarding_state {
+-				ForwardingState::Idle => {
+-					let next_notification_event =
+-						this.notification_service.next_event().poll_unpin(cx);
+-					let sync_event_stream = this.sync_event_stream.poll_next_unpin(cx);
++		// Messages waiting for room go first, so that each sink receives messages in order.
++		this.retain_sinks(|sink, backlog| backlog.flush(sink));
+ 
+-					if next_notification_event.is_pending() && sync_event_stream.is_pending() {
+-						break;
+-					}
 +		loop {
 +			if budget == 0 {
 +				// There may be more events ready: make sure the engine is polled again without
@@ -212,17 +345,6 @@ index de1c443d934..c36375a4c36 100644
 +				break;
 +			}
  
--		'outer: loop {
--			match &mut this.forwarding_state {
--				ForwardingState::Idle => {
--					let next_notification_event =
--						this.notification_service.next_event().poll_unpin(cx);
--					let sync_event_stream = this.sync_event_stream.poll_next_unpin(cx);
--
--					if next_notification_event.is_pending() && sync_event_stream.is_pending() {
--						break;
--					}
--
 -					match next_notification_event {
 -						Poll::Ready(Some(event)) => match event {
 -							NotificationEvent::ValidateInboundSubstream {
@@ -379,8 +501,20 @@ index de1c443d934..c36375a4c36 100644
  			}
  		}
  
+@@ -336,10 +466,7 @@ impl<B: BlockT> Future for GossipEngine<B> {
+ 			this.periodic_maintenance_interval.reset(PERIODIC_MAINTENANCE_INTERVAL);
+ 			this.state_machine.tick(&mut this.notification_service);
+ 
+-			this.message_sinks.retain(|_, sinks| {
+-				sinks.retain(|sink| !sink.is_closed());
+-				!sinks.is_empty()
+-			});
++			this.retain_sinks(|sink, _| !sink.is_closed());
+ 		}
+ 
+ 		Poll::Pending
 diff --git a/substrate/client/network-gossip/src/state_machine.rs b/substrate/client/network-gossip/src/state_machine.rs
-index 8a850fa4d5c..ad5c0b56b54 100644
+index 8a850fa..ca8754c 100644
 --- a/substrate/client/network-gossip/src/state_machine.rs
 +++ b/substrate/client/network-gossip/src/state_machine.rs
 @@ -64,6 +64,25 @@ pub struct TopicNotification {
@@ -490,7 +624,7 @@ index 8a850fa4d5c..ad5c0b56b54 100644
  	pub fn send_topic(
  		&mut self,
 diff --git a/substrate/client/network/src/config.rs b/substrate/client/network/src/config.rs
-index 6e653ac83c5..d5b9e6350a5 100644
+index 6e653ac..d5b9e63 100644
 --- a/substrate/client/network/src/config.rs
 +++ b/substrate/client/network/src/config.rs
 @@ -24,7 +24,10 @@
@@ -506,7 +640,7 @@ index 6e653ac83c5..d5b9e6350a5 100644
  		IncomingRequest, OutgoingResponse, ProtocolConfig as RequestResponseConfig,
  	},
 diff --git a/substrate/client/network/src/protocol.rs b/substrate/client/network/src/protocol.rs
-index e3eb6d7b4cf..d6766e96977 100644
+index e3eb6d7..d6766e9 100644
 --- a/substrate/client/network/src/protocol.rs
 +++ b/substrate/client/network/src/protocol.rs
 @@ -46,7 +46,10 @@ use notifications::{Notifications, NotificationsOut};
@@ -522,7 +656,7 @@ index e3eb6d7b4cf..d6766e96977 100644
  mod notifications;
  
 diff --git a/substrate/client/network/src/protocol/notifications.rs b/substrate/client/network/src/protocol/notifications.rs
-index 2691496234a..190eda28f51 100644
+index 2691496..190eda2 100644
 --- a/substrate/client/network/src/protocol/notifications.rs
 +++ b/substrate/client/network/src/protocol/notifications.rs
 @@ -22,7 +22,10 @@
@@ -538,7 +672,7 @@ index 2691496234a..190eda28f51 100644
  
  pub(crate) use self::service::ProtocolHandle;
 diff --git a/substrate/client/network/src/protocol/notifications/service/metrics.rs b/substrate/client/network/src/protocol/notifications/service/metrics.rs
-index f24f73fc556..f09c46f0446 100644
+index f24f73f..f09c46f 100644
 --- a/substrate/client/network/src/protocol/notifications/service/metrics.rs
 +++ b/substrate/client/network/src/protocol/notifications/service/metrics.rs
 @@ -53,3 +53,14 @@ pub fn register_notification_received(
@@ -557,7 +691,7 @@ index f24f73fc556..f09c46f0446 100644
 +	}
 +}
 diff --git a/substrate/client/network/src/protocol/notifications/service/mod.rs b/substrate/client/network/src/protocol/notifications/service/mod.rs
-index f585f77e690..8113159164c 100644
+index f585f77..8113159 100644
 --- a/substrate/client/network/src/protocol/notifications/service/mod.rs
 +++ b/substrate/client/network/src/protocol/notifications/service/mod.rs
 @@ -17,6 +17,40 @@
@@ -2034,7 +2168,7 @@ index f585f77e690..8113159164c 100644
 -		.fold("mpsc-notification-to-protocol".into(), |acc, val| format!("{}-{}", acc, val))
 -}
 diff --git a/substrate/client/network/src/service/metrics.rs b/substrate/client/network/src/service/metrics.rs
-index d5ef3d0be9d..94fd73c448a 100644
+index d5ef3d0..94fd73c 100644
 --- a/substrate/client/network/src/service/metrics.rs
 +++ b/substrate/client/network/src/service/metrics.rs
 @@ -328,6 +328,13 @@ impl NotificationMetrics {
@@ -2080,7 +2214,7 @@ index d5ef3d0be9d..94fd73c448a 100644
  				GaugeVec::new(
  					Opts::new(
 diff --git a/substrate/client/network/src/service/out_events.rs b/substrate/client/network/src/service/out_events.rs
-index 2f77cd6facd..fc186f39f9e 100644
+index 2f77cd6..43b3899 100644
 --- a/substrate/client/network/src/service/out_events.rs
 +++ b/substrate/client/network/src/service/out_events.rs
 @@ -30,6 +30,15 @@
