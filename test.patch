@@ -3195,7 +3195,7 @@ index 0000000..e2ee4cf
 +}
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..ad98a78
+index 0000000..610abb9
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,119 @@
@@ -3296,13 +3296,13 @@ index 0000000..ad98a78
 +    FILTER='not test(ote5mc)'
 +else
 +    echo "Running new tests (bounded delivery of network events)..."
++    export RUSTFLAGS="${RUSTFLAGS:-} --cfg ote5mc"
 +    # ONLY the tests added by test.patch:
 +    #   sc-network-gossip: bridge_tests_ote5mc
 +    #   sc-network:        protocol::notifications::service::bounded_tests_ote5mc
 +    #                      service::out_events::bounded_tests_ote5mc
 +    FILTER='test(ote5mc)'
 +fi
-+
 +cargo nextest run \
 +    --config-file "$NEXTEST_CONFIG" \
 +    --profile ci \
