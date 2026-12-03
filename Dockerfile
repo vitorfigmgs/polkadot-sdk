@@ -45,9 +45,9 @@ COPY . .
 RUN unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS && cargo fetch --locked
 
 RUN unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS && \
-    CARGO_TARGET_DIR=/app/target-base \
+    CARGO_TARGET_DIR=/app/target \
       cargo nextest run -p sc-network -p sc-network-gossip -p sc-consensus-grandpa --lib --tests --no-run && \
-    CARGO_TARGET_DIR=/app/target-new \
+    CARGO_TARGET_DIR=/app/target \
       RUSTFLAGS="--cfg hidden --check-cfg=cfg(hidden)" \
       cargo nextest run -p sc-network -p sc-network-gossip --lib --tests --no-run && \
     chmod -R a+rwX /app /opt/cargo
