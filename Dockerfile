@@ -40,10 +40,7 @@ ENV SKIP_WASM_BUILD=1 \
 ARG POLKADOT_SDK_REF=3f06135e662e854fe0573ce962e4a6904c07bac1
 WORKDIR /app
 
-RUN git init && \
-    git remote add origin https://github.com/paritytech/polkadot-sdk.git && \
-    git fetch --depth 1 origin "${POLKADOT_SDK_REF}" && \
-    git checkout FETCH_HEAD
+COPY . .
 
 RUN unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS && cargo fetch --locked
 
