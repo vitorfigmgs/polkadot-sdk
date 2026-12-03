@@ -1,5 +1,5 @@
 diff --git a/substrate/client/network-gossip/src/bridge.rs b/substrate/client/network-gossip/src/bridge.rs
-index de1c443..ae90f39 100644
+index de1c443d93..ae90f39960 100644
 --- a/substrate/client/network-gossip/src/bridge.rs
 +++ b/substrate/client/network-gossip/src/bridge.rs
 @@ -17,7 +17,9 @@
@@ -514,7 +514,7 @@ index de1c443..ae90f39 100644
  
  		Poll::Pending
 diff --git a/substrate/client/network-gossip/src/state_machine.rs b/substrate/client/network-gossip/src/state_machine.rs
-index 8a850fa..ca8754c 100644
+index 8a850fa4d5..ca8754c6d5 100644
 --- a/substrate/client/network-gossip/src/state_machine.rs
 +++ b/substrate/client/network-gossip/src/state_machine.rs
 @@ -64,6 +64,25 @@ pub struct TopicNotification {
@@ -624,7 +624,7 @@ index 8a850fa..ca8754c 100644
  	pub fn send_topic(
  		&mut self,
 diff --git a/substrate/client/network/src/config.rs b/substrate/client/network/src/config.rs
-index 6e653ac..d5b9e63 100644
+index 6e653ac83c..5c09375df6 100644
 --- a/substrate/client/network/src/config.rs
 +++ b/substrate/client/network/src/config.rs
 @@ -24,7 +24,10 @@
@@ -633,14 +633,14 @@ index 6e653ac..d5b9e63 100644
  	peer_store::PeerStoreProvider,
 -	protocol::{notification_service, NotificationsSink, ProtocolHandlePair},
 +	protocol::{
-+		notification_service, notification_service_with_limits, NotificationBufferLimits,
++		notification_service, notification_service_with_config, NotificationServiceConfig,
 +		NotificationsSink, ProtocolHandlePair,
 +	},
  	request_responses::{
  		IncomingRequest, OutgoingResponse, ProtocolConfig as RequestResponseConfig,
  	},
 diff --git a/substrate/client/network/src/protocol.rs b/substrate/client/network/src/protocol.rs
-index e3eb6d7..d6766e9 100644
+index e3eb6d7b4c..8ac362881a 100644
 --- a/substrate/client/network/src/protocol.rs
 +++ b/substrate/client/network/src/protocol.rs
 @@ -46,7 +46,10 @@ use notifications::{Notifications, NotificationsOut};
@@ -649,14 +649,14 @@ index e3eb6d7..d6766e9 100644
  
 -pub use notifications::{notification_service, NotificationsSink, ProtocolHandlePair, Ready};
 +pub use notifications::{
-+	notification_service, notification_service_with_limits, NotificationBufferLimits,
++	notification_service, notification_service_with_config, NotificationServiceConfig,
 +	NotificationsSink, ProtocolHandlePair, Ready,
 +};
  
  mod notifications;
  
 diff --git a/substrate/client/network/src/protocol/notifications.rs b/substrate/client/network/src/protocol/notifications.rs
-index 2691496..190eda2 100644
+index 2691496234..c95adc55fd 100644
 --- a/substrate/client/network/src/protocol/notifications.rs
 +++ b/substrate/client/network/src/protocol/notifications.rs
 @@ -22,7 +22,10 @@
@@ -665,14 +665,14 @@ index 2691496..190eda2 100644
  	handler::{NotificationsSink, Ready},
 -	service::{notification_service, ProtocolHandlePair},
 +	service::{
-+		notification_service, notification_service_with_limits, NotificationBufferLimits,
++		notification_service, notification_service_with_config, NotificationServiceConfig,
 +		ProtocolHandlePair,
 +	},
  };
  
  pub(crate) use self::service::ProtocolHandle;
 diff --git a/substrate/client/network/src/protocol/notifications/service/metrics.rs b/substrate/client/network/src/protocol/notifications/service/metrics.rs
-index f24f73f..f09c46f 100644
+index f24f73fc55..f09c46f044 100644
 --- a/substrate/client/network/src/protocol/notifications/service/metrics.rs
 +++ b/substrate/client/network/src/protocol/notifications/service/metrics.rs
 @@ -53,3 +53,14 @@ pub fn register_notification_received(
@@ -691,7 +691,7 @@ index f24f73f..f09c46f 100644
 +	}
 +}
 diff --git a/substrate/client/network/src/protocol/notifications/service/mod.rs b/substrate/client/network/src/protocol/notifications/service/mod.rs
-index f585f77..8113159 100644
+index f585f77e69..b0bd4188d6 100644
 --- a/substrate/client/network/src/protocol/notifications/service/mod.rs
 +++ b/substrate/client/network/src/protocol/notifications/service/mod.rs
 @@ -17,6 +17,40 @@
@@ -710,7 +710,7 @@ index f585f77..8113159 100644
 +//!
 +//! The memory a subscriber's buffer uses is bounded:
 +//!
-+//! - Received notifications are buffered within the [`NotificationBufferLimits`] of the protocol,
++//! - Received notifications are buffered within the [`NotificationServiceConfig`] of the protocol,
 +//!   for the subscriber as a whole and for each peer. A notification that would make the buffered
 +//!   notifications exceed a limit is discarded for that subscriber when it's reported, and counted
 +//!   by the `substrate_sub_libp2p_notifications_dropped_total` metric. The notifications already
@@ -775,12 +775,12 @@ index f585f77..8113159 100644
 +/// the notifications buffered for a subscriber exceed any of these limits is discarded for that
 +/// subscriber when it's reported. The notifications already buffered are kept.
 +///
-+/// Every subscriber, the [`NotificationService`] returned by [`notification_service_with_limits()`]
++/// Every subscriber, the [`NotificationService`] returned by [`notification_service_with_config()`]
 +/// and each of its clones, is limited independently. Lifecycle events, such as substream opens and
 +/// closes and inbound substream validations, are never discarded because of these limits and don't
 +/// count towards them.
 +#[derive(Debug, Clone, PartialEq, Eq)]
-+pub struct NotificationBufferLimits {
++pub struct NotificationServiceConfig {
 +	/// Maximum number of notifications buffered for a subscriber.
 +	pub max_notifications: usize,
 +
@@ -795,7 +795,7 @@ index f585f77..8113159 100644
 +	pub max_bytes_per_peer: usize,
 +}
 +
-+impl Default for NotificationBufferLimits {
++impl Default for NotificationServiceConfig {
 +	fn default() -> Self {
 +		Self {
 +			max_notifications: 65_536,
@@ -1050,7 +1050,7 @@ index f585f77..8113159 100644
 +	protocol: ProtocolName,
 +
 +	/// Limits on the buffered notifications.
-+	limits: NotificationBufferLimits,
++	limits: NotificationServiceConfig,
 +
 +	/// Buffered events, oldest first.
 +	slots: VecDeque<Slot>,
@@ -1079,7 +1079,7 @@ index f585f77..8113159 100644
 +
 +impl Subscriber {
 +	/// Create new [`Subscriber`] that doesn't know any peer.
-+	fn new(protocol: ProtocolName, limits: NotificationBufferLimits) -> Self {
++	fn new(protocol: ProtocolName, limits: NotificationServiceConfig) -> Self {
 +		Self {
 +			protocol,
 +			limits,
@@ -1098,7 +1098,7 @@ index f585f77..8113159 100644
 +	/// events that bring this view to the reported state, `connections`, buffered.
 +	fn with_view(
 +		protocol: ProtocolName,
-+		limits: NotificationBufferLimits,
++		limits: NotificationServiceConfig,
 +		view: &Subscriber,
 +		connections: &HashMap<PeerId, ReportedConnection>,
 +	) -> Self {
@@ -1456,7 +1456,7 @@ index f585f77..8113159 100644
 +#[derive(Debug)]
 +struct ProtocolState {
 +	/// Limits on the notifications buffered for each subscriber.
-+	limits: NotificationBufferLimits,
++	limits: NotificationServiceConfig,
 +
 +	/// Latest reported connection of each connected peer.
 +	connections: HashMap<PeerId, ReportedConnection>,
@@ -2120,30 +2120,30 @@ index f585f77..8113159 100644
  ///
  /// Handle pair allows `Notifications` and the protocol to communicate with each other directly.
 +///
-+/// Inbound notifications are buffered within [`NotificationBufferLimits::default()`], see
-+/// [`notification_service_with_limits()`].
++/// Inbound notifications are buffered within [`NotificationServiceConfig::default()`], see
++/// [`notification_service_with_config()`].
  pub fn notification_service(
  	protocol: ProtocolName,
 +) -> (ProtocolHandlePair, Box<dyn NotificationService>) {
-+	notification_service_with_limits(protocol, NotificationBufferLimits::default())
++	notification_service_with_config(protocol, NotificationServiceConfig::default())
 +}
 +
 +/// Create new (protocol, notification) handle pair whose subscribers buffer inbound notifications
-+/// within `limits`.
++/// within `config`.
 +///
 +/// Handle pair allows `Notifications` and the protocol to communicate with each other directly.
-+pub fn notification_service_with_limits(
++pub fn notification_service_with_config(
 +	protocol: ProtocolName,
-+	limits: NotificationBufferLimits,
++	config: NotificationServiceConfig,
  ) -> (ProtocolHandlePair, Box<dyn NotificationService>) {
  	let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE_SIZE);
  
 -	let (event_tx, event_rx) =
 -		tracing_unbounded(metric_label_for_protocol(&protocol).leak(), 100_000);
 -	let subscribers = Arc::new(Mutex::new(vec![event_tx]));
-+	let subscriber = Arc::new(Mutex::new(Subscriber::new(protocol.clone(), limits.clone())));
++	let subscriber = Arc::new(Mutex::new(Subscriber::new(protocol.clone(), config.clone())));
 +	let state = Arc::new(Mutex::new(ProtocolState {
-+		limits,
++		limits: config,
 +		connections: HashMap::new(),
 +		next_connection_id: 0,
 +		subscribers: vec![subscriber.clone()],
@@ -2168,7 +2168,7 @@ index f585f77..8113159 100644
 -		.fold("mpsc-notification-to-protocol".into(), |acc, val| format!("{}-{}", acc, val))
 -}
 diff --git a/substrate/client/network/src/service/metrics.rs b/substrate/client/network/src/service/metrics.rs
-index d5ef3d0..94fd73c 100644
+index d5ef3d0be9..94fd73c448 100644
 --- a/substrate/client/network/src/service/metrics.rs
 +++ b/substrate/client/network/src/service/metrics.rs
 @@ -328,6 +328,13 @@ impl NotificationMetrics {
@@ -2214,7 +2214,7 @@ index d5ef3d0..94fd73c 100644
  				GaugeVec::new(
  					Opts::new(
 diff --git a/substrate/client/network/src/service/out_events.rs b/substrate/client/network/src/service/out_events.rs
-index 2f77cd6..43b3899 100644
+index 2f77cd6fac..43b38999c3 100644
 --- a/substrate/client/network/src/service/out_events.rs
 +++ b/substrate/client/network/src/service/out_events.rs
 @@ -30,6 +30,15 @@

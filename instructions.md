@@ -15,8 +15,8 @@ Scope: the libp2p notification service, the network event broadcast channels (sc
 
 ### Contracts
 
-- NotificationBufferLimits: public struct implementing Default, Clone, Debug, with public usize fields max_notifications, max_bytes, max_notifications_per_peer, max_bytes_per_peer.
-- `notification_service_with_limits(protocol: ProtocolName, limits: NotificationBufferLimits) -> (ProtocolHandlePair, Box<dyn NotificationService>)`, next to notification_service, which behaves as if given NotificationBufferLimits::default().
+- NotificationServiceConfig: public struct implementing Default, Clone, Debug, with public usize fields max_notifications, max_bytes, max_notifications_per_peer, max_bytes_per_peer.
+- `notification_service_with_config(protocol: ProtocolName, config: NotificationServiceConfig) -> (ProtocolHandlePair, Box<dyn NotificationService>)`, next to notification_service, which behaves as if given NotificationServiceConfig::default().
 - Counter substrate_sub_libp2p_notifications_dropped_total{protocol}.
 - These crate-internal items keep their names and signatures: ProtocolHandlePair::split, `ProtocolHandle::{report_incoming_substream, report_substream_opened, report_substream_closed, report_notification_received, report_notification_sink_replaced}`, `ValidationCallResult` and NotificationsSink::new.
 
@@ -29,7 +29,7 @@ Scope: the libp2p notification service, the network event broadcast channels (sc
 - **NS-5** However often a peer reconnects while the subscriber does not read, the number of opens and closes of that peer buffered stays within a constant bound: the smallest one that can always be met without breaking NS-4 or the rule below. When the bound leaves no room for every connection, as few connections as possible are lost, oldest first. Once the subscriber has read everything, its view of the peer (connected or not, handshake, sink used for sending) matches the latest reported state.
 - **NS-6** Subscribers are limited independently. Dropping one stops delivery to it only.
 - **NS-7** The dropped counter counts discards under NS-1 and nothing else: each one increments it by exactly one, at the moment the event is discarded.
-- **NS-8** NotificationBufferLimits::default() satisfies: max_notifications in [1 024, 100 000]; max_bytes in [1 MiB, 64 MiB]; max_notifications_per_peer in [256, max_notifications]; max_bytes_per_peer in [256 KiB, max_bytes].
+- **NS-8** NotificationServiceConfig::default() satisfies: max_notifications in [1 024, 100 000]; max_bytes in [1 MiB, 64 MiB]; max_notifications_per_peer in [256, max_notifications]; max_bytes_per_peer in [256 KiB, max_bytes].
 - **NS-9** The opens and closes that bring a clone to the same view of each peer as its source, at the latest reported state, are buffered for it as for any subscriber.
 
 ## 2. Network event broadcast channels

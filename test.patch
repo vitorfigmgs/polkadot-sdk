@@ -1,5 +1,5 @@
 diff --git a/substrate/client/network-gossip/src/bridge.rs b/substrate/client/network-gossip/src/bridge.rs
-index de1c443..9766978 100644
+index de1c443d93..9766978d45 100644
 --- a/substrate/client/network-gossip/src/bridge.rs
 +++ b/substrate/client/network-gossip/src/bridge.rs
 @@ -897,3 +897,7 @@ mod tests {
@@ -12,7 +12,7 @@ index de1c443..9766978 100644
 +mod bridge_tests_ote5mc;
 diff --git a/substrate/client/network-gossip/src/bridge_tests_ote5mc.rs b/substrate/client/network-gossip/src/bridge_tests_ote5mc.rs
 new file mode 100644
-index 0000000..d0f5064
+index 0000000000..d0f50647de
 --- /dev/null
 +++ b/substrate/client/network-gossip/src/bridge_tests_ote5mc.rs
 @@ -0,0 +1,944 @@
@@ -962,7 +962,7 @@ index 0000000..d0f5064
 +}
 diff --git a/substrate/client/network/src/protocol/notifications/service/bounded_tests_ote5mc.rs b/substrate/client/network/src/protocol/notifications/service/bounded_tests_ote5mc.rs
 new file mode 100644
-index 0000000..e19cd10
+index 0000000000..6ab0b0dbf3
 --- /dev/null
 +++ b/substrate/client/network/src/protocol/notifications/service/bounded_tests_ote5mc.rs
 @@ -0,0 +1,1792 @@
@@ -987,8 +987,8 @@ index 0000000..e19cd10
 +//! Behaviour tests for bounded delivery of notification events to protocol subscribers.
 +
 +use super::{
-+	notification_service, notification_service_with_limits,
-+	NotificationBufferLimits, ProtocolHandle, ProtocolHandlePair, ValidationCallResult,
++	notification_service, notification_service_with_config,
++	NotificationServiceConfig, ProtocolHandle, ProtocolHandlePair, ValidationCallResult,
 +};
 +use crate::{
 +	protocol::notifications::handler::{NotificationsSink, NotificationsSinkMessage},
@@ -1026,8 +1026,8 @@ index 0000000..e19cd10
 +	max_bytes: usize,
 +	max_notifications_per_peer: usize,
 +	max_bytes_per_peer: usize,
-+) -> NotificationBufferLimits {
-+	let mut limits = NotificationBufferLimits::default();
++) -> NotificationServiceConfig {
++	let mut limits = NotificationServiceConfig::default();
 +	limits.max_notifications = max_notifications;
 +	limits.max_bytes = max_bytes;
 +	limits.max_notifications_per_peer = max_notifications_per_peer;
@@ -1194,8 +1194,8 @@ index 0000000..e19cd10
 +}
 +
 +impl Harness {
-+	fn new(limits: NotificationBufferLimits) -> Self {
-+		Self::from_parts(notification_service_with_limits(PROTOCOL.into(), limits))
++	fn new(limits: NotificationServiceConfig) -> Self {
++		Self::from_parts(notification_service_with_config(PROTOCOL.into(), limits))
 +	}
 +
 +	fn with_defaults() -> Self {
@@ -1784,7 +1784,7 @@ index 0000000..e19cd10
 +		 never reading, then the reading one goes away",
 +	);
 +	let (pair, mut reader) =
-+		notification_service_with_limits(PROTOCOL.into(), limits(1_000, NO_LIMIT, 10, NO_LIMIT));
++		notification_service_with_config(PROTOCOL.into(), limits(1_000, NO_LIMIT, 10, NO_LIMIT));
 +	it_should("allow an additional subscriber");
 +	let idle = NotificationService::clone(reader.as_mut());
 +	assert!(idle.is_ok());
@@ -1830,7 +1830,7 @@ index 0000000..e19cd10
 +#[test]
 +fn default_limits_are_within_the_documented_ranges() {
 +	scenario("a protocol opts into the default limits");
-+	let defaults = NotificationBufferLimits::default();
++	let defaults = NotificationServiceConfig::default();
 +
 +	it_should("keep every default within its documented range (NS-7)");
 +	assert!((1_024..=100_000).contains(&defaults.max_notifications), "{defaults:?}");
@@ -1876,7 +1876,7 @@ index 0000000..e19cd10
 +		 subscriber is busy; the subscriber then catches up and the peer keeps sending",
 +	);
 +	const SIZE: usize = 9;
-+	let defaults = NotificationBufferLimits::default();
++	let defaults = NotificationServiceConfig::default();
 +	let tightest = defaults
 +		.max_notifications
 +		.min(defaults.max_notifications_per_peer)
@@ -1885,7 +1885,7 @@ index 0000000..e19cd10
 +	let flood = tightest + 1_000;
 +
 +	// `notification_service` behaves as if given the default limits.
-+	for mut h in [Harness::with_defaults(), Harness::new(NotificationBufferLimits::default())] {
++	for mut h in [Harness::with_defaults(), Harness::new(NotificationServiceConfig::default())] {
 +		let peer = test_peer(18);
 +		let _end = h.open(peer, handshake(1, 0));
 +		drain(&mut h.subscriber);
@@ -2358,7 +2358,7 @@ index 0000000..e19cd10
 +/// is discarded (NS-3), and a clone starts with the view of its source, then catches up as any
 +/// subscriber must (NS-5).
 +struct ModelSubscriber {
-+	limits: NotificationBufferLimits,
++	limits: NotificationServiceConfig,
 +	peers: HashMap<PeerId, ModelPeer>,
 +	notifications: usize,
 +	bytes: usize,
@@ -2369,7 +2369,7 @@ index 0000000..e19cd10
 +}
 +
 +impl ModelSubscriber {
-+	fn new(limits: NotificationBufferLimits) -> Self {
++	fn new(limits: NotificationServiceConfig) -> Self {
 +		Self {
 +			limits,
 +			peers: HashMap::new(),
@@ -2593,7 +2593,7 @@ index 0000000..e19cd10
 +		2 + rng.below(7) as usize,
 +		30 + rng.below(220) as usize,
 +	);
-+	let (pair, service) = notification_service_with_limits(PROTOCOL.into(), lim.clone());
++	let (pair, service) = notification_service_with_config(PROTOCOL.into(), lim.clone());
 +	let registry = Registry::new();
 +	let (mut producer, _commands) = pair.split();
 +	producer.set_metrics(NotificationMetrics::new(Some(&registry)));
@@ -2759,7 +2759,7 @@ index 0000000..e19cd10
 +	PeerId::from_bytes(&bytes).expect("a SHA2-256 multihash is a valid peer id; qed")
 +}
 diff --git a/substrate/client/network/src/protocol/notifications/service/mod.rs b/substrate/client/network/src/protocol/notifications/service/mod.rs
-index f585f77..5376552 100644
+index f585f77e69..5376552382 100644
 --- a/substrate/client/network/src/protocol/notifications/service/mod.rs
 +++ b/substrate/client/network/src/protocol/notifications/service/mod.rs
 @@ -48,6 +48,9 @@ pub(crate) mod metrics;
@@ -2773,7 +2773,7 @@ index f585f77..5376552 100644
  const LOG_TARGET: &str = "sub-libp2p::notification::service";
  
 diff --git a/substrate/client/network/src/service/out_events.rs b/substrate/client/network/src/service/out_events.rs
-index 2f77cd6..f7d5a6c 100644
+index 2f77cd6fac..f7d5a6cb63 100644
 --- a/substrate/client/network/src/service/out_events.rs
 +++ b/substrate/client/network/src/service/out_events.rs
 @@ -377,3 +377,6 @@ impl Metrics {
@@ -2785,7 +2785,7 @@ index 2f77cd6..f7d5a6c 100644
 +mod bounded_tests_ote5mc;
 diff --git a/substrate/client/network/src/service/out_events/bounded_tests_ote5mc.rs b/substrate/client/network/src/service/out_events/bounded_tests_ote5mc.rs
 new file mode 100644
-index 0000000..e2ee4cf
+index 0000000000..e2ee4cf6f1
 --- /dev/null
 +++ b/substrate/client/network/src/service/out_events/bounded_tests_ote5mc.rs
 @@ -0,0 +1,404 @@
@@ -3195,7 +3195,7 @@ index 0000000..e2ee4cf
 +}
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..47c7e10
+index 0000000000..47c7e1064c
 --- /dev/null
 +++ b/test.sh
 @@ -0,0 +1,124 @@
