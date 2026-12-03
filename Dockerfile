@@ -45,10 +45,13 @@ RUN git init && \
     git fetch --depth 1 origin "${POLKADOT_SDK_REF}" && \
     git checkout FETCH_HEAD
 
-RUN cargo fetch --locked && \
+RUN unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS && cargo fetch --locked
+
+RUN unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS && \
     CARGO_TARGET_DIR=/app/target-base \
       cargo nextest run -p sc-network -p sc-network-gossip -p sc-consensus-grandpa --lib --tests --no-run && \
-    CARGO_TARGET_DIR=/app/target-new RUSTFLAGS="--cfg ote5mc" \
+    CARGO_TARGET_DIR=/app/target-new \
+      RUSTFLAGS="--cfg hidden --check-cfg=cfg(hidden)" \
       cargo nextest run -p sc-network -p sc-network-gossip --lib --tests --no-run && \
     chmod -R a+rwX /app /opt/cargo
 

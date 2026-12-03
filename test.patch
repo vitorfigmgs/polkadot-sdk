@@ -1,5 +1,5 @@
 diff --git a/substrate/client/network-gossip/src/bridge.rs b/substrate/client/network-gossip/src/bridge.rs
-index de1c443..a33635f 100644
+index de1c443..9766978 100644
 --- a/substrate/client/network-gossip/src/bridge.rs
 +++ b/substrate/client/network-gossip/src/bridge.rs
 @@ -897,3 +897,7 @@ mod tests {
@@ -7,7 +7,7 @@ index de1c443..a33635f 100644
  	}
  }
 +
-+#[cfg(all(test, ote5mc))]
++#[cfg(all(test, hidden))]
 +#[path = "bridge_tests_ote5mc.rs"]
 +mod bridge_tests_ote5mc;
 diff --git a/substrate/client/network-gossip/src/bridge_tests_ote5mc.rs b/substrate/client/network-gossip/src/bridge_tests_ote5mc.rs
@@ -2759,21 +2759,21 @@ index 0000000..e19cd10
 +	PeerId::from_bytes(&bytes).expect("a SHA2-256 multihash is a valid peer id; qed")
 +}
 diff --git a/substrate/client/network/src/protocol/notifications/service/mod.rs b/substrate/client/network/src/protocol/notifications/service/mod.rs
-index f585f77..75a45b4 100644
+index f585f77..5376552 100644
 --- a/substrate/client/network/src/protocol/notifications/service/mod.rs
 +++ b/substrate/client/network/src/protocol/notifications/service/mod.rs
 @@ -48,6 +48,9 @@ pub(crate) mod metrics;
  #[cfg(test)]
  mod tests;
  
-+#[cfg(all(test, ote5mc))]
++#[cfg(all(test, hidden))]
 +mod bounded_tests_ote5mc;
 +
  /// Logging target for the file.
  const LOG_TARGET: &str = "sub-libp2p::notification::service";
  
 diff --git a/substrate/client/network/src/service/out_events.rs b/substrate/client/network/src/service/out_events.rs
-index 2f77cd6..d3308fd 100644
+index 2f77cd6..f7d5a6c 100644
 --- a/substrate/client/network/src/service/out_events.rs
 +++ b/substrate/client/network/src/service/out_events.rs
 @@ -377,3 +377,6 @@ impl Metrics {
@@ -2781,7 +2781,7 @@ index 2f77cd6..d3308fd 100644
  	}
  }
 +
-+#[cfg(all(test, ote5mc))]
++#[cfg(all(test, hidden))]
 +mod bounded_tests_ote5mc;
 diff --git a/substrate/client/network/src/service/out_events/bounded_tests_ote5mc.rs b/substrate/client/network/src/service/out_events/bounded_tests_ote5mc.rs
 new file mode 100644
@@ -3195,10 +3195,11 @@ index 0000000..e2ee4cf
 +}
 diff --git a/test.sh b/test.sh
 new file mode 100755
-index 0000000..e657264
+index 0000000..47c7e10
 --- /dev/null
 +++ b/test.sh
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,124 @@
++
 +#!/usr/bin/env bash
 +#
 +# Usage:
@@ -3275,23 +3276,24 @@ index 0000000..e657264
 +if [ "$TARGET" = "base" ]; then
 +    echo "Running existing sc-network / sc-network-gossip tests..."
 +    export CARGO_TARGET_DIR="$WORKSPACE/target-base"
++
++    unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
++
 +    FILTER='not test(ote5mc)'
 +else
 +    echo "Running new tests (bounded delivery of network events)..."
 +    export CARGO_TARGET_DIR="$WORKSPACE/target-new"
-+    export RUSTFLAGS="${RUSTFLAGS:-} --cfg ote5mc"
-+    # ONLY the tests added by test.patch:
-+    #   sc-network-gossip: bridge_tests_ote5mc
-+    #   sc-network:        protocol::notifications::service::bounded_tests_ote5mc
-+    #                      service::out_events::bounded_tests_ote5mc
++
++    # Match the Docker prebuild configuration exactly.
++    unset CARGO_ENCODED_RUSTFLAGS
++    export RUSTFLAGS="--cfg hidden --check-cfg=cfg(hidden)"
++
 +    FILTER='test(ote5mc)'
 +fi
 +
 +JUNIT_SRC="$CARGO_TARGET_DIR/nextest/ci/junit.xml"
 +rm -f "$JUNIT_SRC"
 +
-+# nextest "ci" profile with JUnit output. Written to a dedicated config file so the
-+# result does not depend on what the repo's own nextest config defines.
 +NEXTEST_CONFIG="$(mktemp --suffix=.toml)"
 +cat > "$NEXTEST_CONFIG" <<EOF
 +[profile.ci]
